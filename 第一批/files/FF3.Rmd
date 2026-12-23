@@ -1,0 +1,227 @@
+An R version implementation of Fama-French three-factor model construction
+
+The original codes in Python are credited to Freda Song Drechler (https://www.fredasongdrechsler.com/full-python-code/fama-french). I re-implement the Python version into R with slight modifications as part of my assignment for Investment class at SMU in Sep 2021.
+```{r}
+library(data.table)
+library(tidyverse)
+library(lubridate)
+options(scipen=200)
+
+# read Compustat data
+## required variables: "gvkey", "datadate", "fyear", "indfmt=INDL", "consol=C", "popsrc=D", "datafmt=STD", "tic", "curcd=USD", "at", "pstk", "pstkl", "pstkrv", "seq", "txditc", "costat"
+comp <- fread('comp.csv')
+comp[,datadate:=as.Date(datadate)]
+comp[,year:=year(datadate)]
+# create preferred stock
+## Book equity, BE, is the COMPUSTAT book value of stockholders’ equity (seq), plus balance sheet deferred taxes and investment tax credits (txditc) if available), minus the book value of preferred stock (ps). Depending on availability. we use the redemption (pstkrv), liquidation (pstkl), or par value (pstk) (in that order) to estimate the book value of preferred stock. Book-to-market equity, BE/ME, for a stock is BE for the fiscal year ending in calendar year t - 1, divided by ME at the end of December of t - 1. [Fama and French (1993)]
+comp[,ps:=ifelse(is.na(pstkrv),pstkl,pstkrv)]
+comp[,ps:=ifelse(is.na(ps),pstk,ps)]
+comp[,ps:=ifelse(is.na(ps),0,ps)]
+comp[.(NA),txditc:=0,on="txditc"]
+
+# create book equity
+## Because of changes in the treatment of deferred taxes described in FASB 109, files produced after August 2016 no longer add Deferred Taxes and Investment Tax Credit to BE for fiscal years ending in 1993 or later. [https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html]
+comp[year(datadate)<1993,be:=seq+txditc-ps]
+comp[year(datadate)>=1993,be:=seq-ps]
+## We do not use negative-BE firms, which are rare before 1980, when calculating the breakpoints for BE/ME or when forming the size-BE/ME portfolios. [Fama and French (1993)]
+comp[,be:=ifelse(be>0,be,NA)]
+
+# number of years in Compustat
+## To be included in the tests, a firm must have CRSP stock prices for December of year t - 1 and June of t and COMPUSTAT book common equity for year t - 1. Moreover, to avoid the survival bias inherent in the way COMPUSTAT adds firms to its tapes [Banz and Breen (1986)], we do not include firms until they have appeared on COMPUSTAT for two years. (COMPUSTAT says it rarely includes more than two years of historical data when it adds firms). [Fama and French (1993)]
+comp <- comp[order(gvkey,datadate)]
+comp[,count:=1:.N,by="gvkey"]
+
+comp <- comp[,c('gvkey','datadate','year','be','count')]
+
+# read CRSP data 
+## required variables: "PERMNO", "date", "SHRCD", "EXCHCD", "PERMCO", "DLSTCD", "DLRET", "PRC", "RET", "SHROUT", "RETX"  
+crsp <- fread('crsp.csv')
+setnames(crsp,tolower(colnames(crsp))) 
+crsp[,date:=as.Date(date)]
+
+# let every date to be the end of each month
+day(crsp$date) <- days_in_month(crsp$date) 
+crsp <- crsp[date>="1962-01-01"]
+
+# add delisting return [Shumway (1997)]
+crsp[,ret:=as.numeric(ret)]
+crsp[,dlret:=as.numeric(dlret)]
+crsp[.(NA),ret:=0,on="ret"]
+crsp[.(NA),dlret:=0,on="dlret"]
+crsp[,retadj:=(1+ret)*(1+dlret)-1]
+
+# calculate market equity
+## negative prc denotes the average of bid and ask from last traded price if there is no last traded price.
+## Market equity (size) is price times shares outstanding. [https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/Data_Library/variable_definitions.html]
+crsp[,me:=shrout*prc %>% abs()]
+
+crsp[,c("dlstcd","dlret","prc","shrout")] <- NULL
+crsp <- crsp[order(date,permco,me)]
+```
+
+As market cap is calculated at issue-level (permno), and book value of equity is calculated at company level, we need to aggregate market cap at company level (permco) for later book-to-market value calculation. And market cap of companies at December of year t-1 is used for portfolio formation at June of year t. 
+```{r}
+#	Book-to-Market. The book-to-market ratio used to form portfolios in June of year t is book equity for the fiscal year ending in calendar year t-1, divided by market equity at the end of December of t-1. [https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/Data_Library/variable_definitions.html]
+# sum of me across different permno belonging to same permco a given date
+crsp1 <- crsp[,sum(me),by=c("date","permco")] %>% setnames("V1","me")
+crsp2 <- crsp[crsp1,on=c("date","permco")][,ifdrop:=me!=max(me),by=c("date","permco")]
+crsp2 <- crsp2[!.(TRUE),on="ifdrop"]
+crsp2 <- crsp2[,!c("me","ifdrop")] %>% setnames("i.me","me")
+crsp2 <- crsp2[order(permno,date)]
+
+# July to June dates
+## Monthly value-weighted returns on the six portfolios are calculated from July of year t to June of t + 1, and the portfolios are reformed in June of t + 1. We calculate returns beginning in July of year t to be sure that book equity for year t - 1 is known. [Fama and French (1993)]
+crsp2[,year:=year(date)]
+crsp2[,month:=month(date)]
+crsp2[,ffyear:=(month(date)>6)*year(date)+(month(date)<=6)*(year(date)-1)]
+crsp2[,ffmonth:=(month(date)>6)*(month(date)-6)+(month(date)<=6)*(month(date)+6)]
+crsp2[,retx:=as.numeric(retx)]
+crsp2 <- crsp2[!.(NA),on="retx"]
+crsp2[,retxplusone:=(1+retx)]
+
+# cumret by stock
+crsp2[,cumretx:=retxplusone%>%cumprod(),by=c("permno","ffyear")]
+
+# lag cumret
+crsp2[,lagcumretx:=shift(cumretx,type="lag"),by="permno"]
+
+# lag market cap
+crsp2[,lme:=shift(me,type="lag"),by="permno"]
+
+# if first permno then use me/(1+retx) to replace the missing value
+crsp2[,count:=1:.N,by="permno"]
+crsp2[,lme:=ifelse(count==1,me/retxplusone,lme)]
+
+# baseline me
+mebase <- crsp2[ffmonth==1,c('permno','ffyear','lme')] %>% setnames("lme","mebase")
+
+# merge result back together
+crsp3 <- mebase[crsp2,on=c("permno","ffyear")]
+crsp3[,wt:=ifelse(ffmonth==1,lme,mebase*lagcumretx)]
+
+# keep December market cap
+decme <- crsp2[month(date)==12]
+decme <- decme[,c('permno','date','me')] %>% setnames("me","dec_me")
+decme[,year:=(year(date)+1)]
+decme <- decme[,!"date"]
+
+# Info as of June
+## In June of each year t from 1963 to 1991, all NYSE stocks on CRSP are ranked on size (price times shares). [Fama and French (1993)]
+crsp3_jun <- crsp3[month(date)==6]
+crsp_jun <- crsp3_jun[decme,on=c('permno','year'),nomatch=0]
+crsp_jun <- crsp_jun[,c('permno','date','shrcd','exchcd','retadj','me','wt','cumretx','mebase','lme','dec_me')]
+```
+
+Next, we extract linking information from CRSP CCM table to join the market cap information from CRSP together with book-value of equity information from Compustat. With the joined data frame, book-to-market is a straightforward ratio calculation.
+```{r}
+# read ccm link data
+## required variables: "gvkey", "tic", "linkprim", "liid", "linktype=LC, LU", "lpermco", "linkdt", "linkenddt"
+ccm <- fread('ccm.csv')
+setnames(ccm,tolower(colnames(ccm)))
+setnames(ccm,"lpermno","permno")
+ccm <- ccm[linkprim%in%c("P","C")]
+
+# if linkenddt is missing then set to today date
+ccm[,linkendt:=as.Date(linkendt)]
+ccm[,linkenddt:=as.Date(linkenddt)]
+ccm[,linkenddt:=as.Date(ifelse(is.na(linkenddt),today(),linkenddt))]
+ccm1 <- merge(comp[,c('gvkey','datadate','be', 'count')],ccm,by="gvkey")
+
+ccm1[,yearend:=as.Date(paste0(substr(datadate,1,4),"-12-31"))]
+ccm1[,date:=paste(year(yearend %>% as.Date())+1,"-06-30",sep='')]
+
+# set link date bounds
+ccm2 <- ccm1[date>=linkdt&date<=linkenddt]
+ccm2 <- ccm2[,c('gvkey','permno','datadate','yearend','date','be','count')]
+ccm2[,date:=as.Date(date)]
+
+# link comp and crsp
+ccm_jun <- ccm2[crsp_jun, on=c('permno', 'date'),nomatch=0]
+ccm_jun[,beme:=be*1000/dec_me]
+```
+
+Following the original paper's methodology, NYSE stock universe is used for portfolio formation based on size. 
+```{r}
+# select NYSE stocks for bucket breakdown
+# exchcd = 1 and positive beme and positive me and shrcd in (10,11) and at least 2 years in comp
+nyse <- ccm_jun[exchcd==1&beme>0&me>0&count>=2&shrcd%in%c(10,11)]
+# size breakdown
+## In June of each year t from 1963 to 1991, all NYSE stocks on CRSP are ranked on size (price times shares). The median NYSE size is then used to split NYSE, Amex, and (after 1972) NASDAQ stocks into two groups, small and big (S and B). [Fama and French (1993)]
+nyse_sz <- nyse[,median(me),by="date"][order(date)] %>% setnames("V1","sizemedn")
+# beme breakdown
+## We also break NYSE, Amex, and NASDAQ stocks into three book-to-market equity groups based on the breakpoints for the bottom 30% (Low), middle 40% (Medium), and top 30% (High) of the ranked values of BE/ME for NYSE stocks. [Fama and French (1993)]
+nyse_bm <- nyse[,quantile(beme,c(.3,.7)),by="date"][order(date)]%>% setnames("V1","quantile_value")
+nyse_bm[,quantile_type:=rep(c("bm30","bm70"),times=nrow(nyse_bm)/2)]
+nyse_bm <- dcast(nyse_bm, date~quantile_type,value.var = "quantile_value")
+
+nyse_breaks <- nyse_sz[nyse_bm,on="date",nomatch=0]
+# join back size and beme breakdown
+ccm1_jun <- ccm_jun[nyse_breaks,on="date"]
+```
+
+Then apply the functions to the data.table:
+```{r}
+# assign size portfolio
+ccm1_jun[,szport:=ifelse(beme>0&me>0&count>=2&me<=sizemedn,"S",NA)]
+ccm1_jun[,szport:=ifelse(beme>0&me>0&count>=2&me>sizemedn,"B",szport)]
+
+# assign book-to-market portfolio
+ccm1_jun[,bmport:=ifelse(beme>0&me>0&count>=2&beme<=bm30,"L",NA)]
+ccm1_jun[,bmport:=ifelse(beme>0&me>0&count>=2&beme>bm30&beme<=bm70,"M",bmport)]
+ccm1_jun[,bmport:=ifelse(beme>0&me>0&count>=2&beme>bm70,"H",bmport)]
+
+# create positivebmeme and nonmissport variable
+ccm1_jun[,posbm:=ifelse(beme>0&me>0&count>=2,1,0)]
+ccm1_jun[,nonmissport:=ifelse(is.na(bmport),0,1)]
+
+# store portfolio assignment as of June 
+june <- ccm1_jun[,c('permno','date', 'bmport','szport','posbm','nonmissport')]
+june[,ffyear:=year(date)]
+
+# merge back with monthly records  
+crsp3 <- crsp3[,c('date','permno','shrcd','exchcd','retadj','me','wt','cumretx','ffyear')]
+ccm3 <- crsp3[june,on=c("permno","ffyear")]
+
+# keeping only records that meet the criteria
+ccm4 <- ccm3[wt>0&posbm==1&nonmissport==1&shrcd%in%c(10,11)]
+```
+
+Apply the function to calculate value weighted returns within each portfolio:
+```{r}
+# value-weigthed return
+ccm4[,weight:=retadj*wt]
+vwret <- ccm4[,sum(weight)/sum(wt),by=c('date','szport','bmport')] %>% setnames("V1","vwret")
+vwret[,sbport:=paste(szport,bmport,sep='')]
+
+# firm count
+vwret_n <- ccm4 %>% count(date,szport,bmport) %>% setnames("n","n_firms")
+vwret_n[,sbport:=paste(szport,bmport,sep='')]
+
+# transpose
+ff_factors <- dcast(vwret,date~sbport,value.var="vwret")
+ff_nfirms <- dcast(vwret_n,date~sbport,value.var="n_firms")
+
+# create SMB and HML factors
+ff_factors[,WH:=(BH+SH)/2]
+ff_factors[,WL:=(BL+SL)/2]
+ff_factors[,WHML:=WH-WL]
+
+ff_factors[,WB:=(BL+BM+BH)/3]
+ff_factors[,WS:=(SL+SM+SH)/3]
+ff_factors[,WSMB:=WS-WB]
+
+# n firm count
+ff_nfirms[,H:=SH+BH]
+ff_nfirms[,L:=SL+BL]
+ff_nfirms[,HML:=H+L]
+
+ff_nfirms[,B:=BL+BM+BH]
+ff_nfirms[,S:=SL+SM+SH]
+ff_nfirms[,SMB:=B+S]
+ff_nfirms[,TOTAL:=SMB]
+```
+
+References
+
+Fama, E., French, K., 1993. Common risk factors in the returns on stocks and bonds. Journal of Financial Economics 33, 3–56.
+Shumway, T., 1997. The delisting bias in CRSP data. Journal of Finance 52, 327-340.

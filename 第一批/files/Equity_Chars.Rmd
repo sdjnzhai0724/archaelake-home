@@ -1,0 +1,1201 @@
+Construct Equity Characteristics with R
+
+The original codes in Python are credited to Sean (Xin He) (https://github.com/Feng-CityUHK/EquityCharacteristics). I re-implement the Python version into R with slight modifications when replicating Gu, Kelly, and Xiu (2020). This file is a semi-finished product. All comments are welcome.
+
+```{r}
+library(reticulate)
+library(tidyverse)
+library(data.table)
+library(lubridate)
+library(RPostgres)
+library(zoo)
+```
+
+```{r}
+#COMPUSTAT Block
+wrds <- dbConnect(Postgres(),
+                  host='wrds-pgdata.wharton.upenn.edu',
+                  port= ,#please refer to WRDS
+                  dbname='wrds',
+                  sslmode='require',
+                  user= )#please input your personal account
+res <- dbSendQuery(wrds, "
+                    /*header info*/
+                    select c.gvkey, f.cusip, f.datadate, f.fyear, c.cik, substr(c.sic,1,2) as sic2, c.sic, c.naics,
+                    
+                    /*firm variables*/
+                    /*income statement*/
+                    f.sale, f.revt, f.cogs, f.xsga, f.dp, f.xrd, f.xad, f.ib, f.ebitda,
+                    f.ebit, f.nopi, f.spi, f.pi, f.txp, f.ni, f.txfed, f.txfo, f.txt, f.xint,
+                    
+                    /*CF statement and others*/
+                    f.capx, f.oancf, f.dvt, f.ob, f.gdwlia, f.gdwlip, f.gwo, f.mib, f.oiadp, f.ivao,
+                    
+                    /*assets*/
+                    f.rect, f.act, f.che, f.ppegt, f.invt, f.at, f.aco, f.intan, f.ao, f.ppent, f.gdwl, f.fatb, f.fatl,
+                    
+                    /*liabilities*/
+                    f.lct, f.dlc, f.dltt, f.lt, f.dm, f.dcvt, f.cshrc, 
+                    f.dcpstk, f.pstk, f.ap, f.lco, f.lo, f.drc, f.drlt, f.txdi,
+                    
+                    /*equity and other*/
+                    f.ceq, f.scstkc, f.emp, f.csho, f.seq, f.txditc, f.pstkrv, f.pstkl, f.np, f.txdc, f.dpc, f.ajex,
+                    
+                    /*market*/
+                    abs(f.prcc_f) as prcc_f
+                    
+                    from comp.funda as f
+                    left join comp.company as c
+                    on f.gvkey = c.gvkey
+                    
+                    /*get consolidated, standardized, industrial format statements*/
+                    where f.indfmt = 'INDL' 
+                    and f.datafmt = 'STD'
+                    and f.popsrc = 'D'
+                    and f.consol = 'C'
+                    and f.datadate >= '01/01/1959'
+                    ")
+comp <- dbFetch(res, n = -1)
+comp <- as.data.table(comp)
+dbClearResult(res)
+```
+
+```{r}
+# sort and clean up
+comp <- comp[order(gvkey,datadate)]
+# clean up csho
+comp[,csho:=ifelse(csho==0,NA,csho)]
+# calculate Compustat market equity
+comp[,mve_f:=csho*prcc_f]
+# do some clean up. several variables have lots of missing values
+comp[,dr:=ifelse(!is.na(drc)&!is.na(drlt),drc+drlt,NA)]
+comp[,dr:=ifelse(!is.na(drc)&is.na(drlt),drc,dr)]
+comp[,dr:=ifelse(is.na(drc)&!is.na(drlt),drlt,dr)]
+
+comp[,dc:=ifelse(is.na(dcvt)&!is.na(dcpstk)&!is.na(pstk)&dcpstk>pstk,dcpstk-pstk,NA)]
+comp[,dc:=ifelse(is.na(dcvt)&!is.na(dcpstk)&is.na(pstk),dcpstk,dc)]
+comp[,dc:=ifelse(is.na(dc),dcvt,dc)]
+
+comp[,xint0:=ifelse(is.na(dc),0,xint)]
+comp[,xsga0:=ifelse(is.na(xsga),0,0)]
+
+comp[,ceq:=ifelse(ceq==0,NA,ceq)]
+comp[,at:=ifelse(at==0,NA,at)]
+
+comp <- comp[!is.na(at)]
+```
+
+```{r}
+#CRSP Block
+wrds <- dbConnect(Postgres(),
+                  host='wrds-pgdata.wharton.upenn.edu',
+                  port= ,#please refer to WRDS
+                  dbname='wrds',
+                  sslmode='require',
+                  user= )#please input your personal account
+res <- dbSendQuery(wrds, "
+                    select a.prc, a.ret, a.retx, a.shrout, a.vol, a.cfacpr, a.cfacshr, a.date, a.permno, a.permco,
+                      b.ticker, b.ncusip, b.shrcd, b.exchcd
+                      from crsp.msf as a
+                      left join crsp.msenames as b
+                      on a.permno=b.permno
+                      and b.namedt<=a.date
+                      and a.date<=b.nameendt
+                      where a.date >= '01/01/1959'
+                      and b.exchcd between 1 and 3
+                    ")
+crsp <- dbFetch(res, n = -1)
+crsp <- as.data.table(crsp)
+dbClearResult(res)
+```
+
+```{r}
+crsp[,monthend:=rollforward(date)]
+crsp <- crsp[!is.na(prc)]
+crsp[,me:=abs(prc)*shrout]  # calculate market equity
+
+# if Market Equity is Nan then let return equals to 0
+crsp[,ret:=ifelse(is.na(me),0,ret)]
+crsp[,retx:=ifelse(is.na(me),0,retx)]
+
+crsp <- crsp[order(permno,date)]
+
+# Aggregate Market Cap
+###There are cases when the same firm (permco) has two or more securities (permno) at same date. For the purpose of ME for the firm, we aggregated all ME for a given permco, date. This aggregated ME will be assigned to the permno with the largest ME.
+
+# sum of me across different permno belonging to same permco a given date
+crsp_summe <- crsp[,.(monthend,permco,me=sum(me)),by=.(monthend,permco)]
+crsp_maxme <- crsp[,.(monthend,permco,me=max(me)),by=.(monthend,permco)]
+
+crsp1 <- crsp_maxme[crsp,on=.(monthend,permco,me),nomatch=0]
+crsp1[,me:=NULL]
+
+crsp2 <- crsp_summe[crsp1,on=.(monthend,permco),nomatch=0]
+crsp2 <- crsp2[order(permno,monthend)]
+crsp2 <- crsp2[,-c("monthend.1","permco.1","monthend.2","permco.2")]
+```
+
+```{r}
+#CCM Block
+wrds <- dbConnect(Postgres(),
+                  host='wrds-pgdata.wharton.upenn.edu',
+                  port= ,#please refer to WRDS
+                  dbname='wrds',
+                  sslmode='require',
+                  user= )#please input your personal account
+res <- dbSendQuery(wrds, "
+                  select gvkey, lpermno as permno, linktype, linkprim, 
+                  linkdt, linkenddt
+                  from crsp.ccmxpf_linktable
+                  where substr(linktype,1,1)='L'
+                  and (linkprim ='C' or linkprim='P')
+                    ")
+ccm <- dbFetch(res, n = -1)
+dbClearResult(res)
+ccm <- as.data.table(ccm)
+
+ccm[,linkenddt:=as.Date(ifelse(is.na(linkenddt),today(),linkenddt))]
+ccm1 <- merge(comp,ccm,by="gvkey")
+
+ccm1[,datadate:=as.Date(datadate)]
+ccm1[,yearend:=as.Date(paste0(substr(datadate,1,4),"-12-31"))]
+ccm1[,jdate:=rollforward(datadate %m+% months(4))] #rollforward rolls to the last day of the current month
+
+ccm2 <- ccm1[jdate>=linkdt&jdate<=linkenddt]
+
+# link comp and crsp
+setnames(crsp2,"monthend","jdate")
+data_rawa <- crsp2[ccm2,on=.(permno,jdate),nomatch=0]
+
+# filter exchcd & shrcd
+data_rawa <- data_rawa[(exchcd==1|exchcd==2|exchcd==3)&(shrcd==10|shrcd==11)]
+
+data_rawa[,temp:=1:.N,by=.(datadate,permno,linkprim)]
+data_rawa <- data_rawa[temp==1]
+data_rawa[,temp:=.N:1,by=.(permno,yearend,datadate)]
+data_rawa <- data_rawa[temp==1]
+data_rawa[,temp:=NULL]
+data_rawa <- data_rawa[order(permno,jdate)]
+```
+
+```{r}
+# process Market Equity
+#Note: me is CRSP market equity, mve_f is Compustat market equity. Please choose the me below.
+
+data_rawa[,me:=me/1000] # CRSP ME
+# data_rawa['me'] = data_rawa['mve_f']  # Compustat ME
+
+# there are some ME equal to zero since this company do not have price or shares data, we drop these observations
+data_rawa[,me:=ifelse(me==0,NA,me)]
+data_rawa <- data_rawa[!is.na(me)]
+
+# count single stock years
+# data_rawa['count'] = data_rawa.groupby(['gvkey']).cumcount()
+```
+
+```{r}
+#######################################################################################################################
+#                                                  Annual Variables                                                   #
+#######################################################################################################################
+# preferrerd stock
+data_rawa[,ps:=ifelse(is.na(pstkrv),pstkl,pstkrv)]
+data_rawa[,ps:=ifelse(is.na(ps),pstk,ps)]
+data_rawa[,ps:=ifelse(is.na(ps),0,ps)]
+
+data_rawa[,txditc:=ifelse(is.na(txditc),0,txditc)]
+
+# book equity
+data_rawa[,be:=seq+txditc-ps]
+data_rawa[,be:=ifelse(be>0,be,NA)]
+
+# acc
+data_rawa[,act_l1:=shift(act,1,type="lag"),by=.(permno)]
+data_rawa[,lct_l1:=shift(lct,1,type="lag"),by=.(permno)]
+
+data_rawa[,acc:=ifelse(is.na(np),((act-lct)-(act_l1-lct_l1))/(10*be),((act-lct+np)-(act_l1-lct_l1+shift(np,1,type="lag")))/(10*be)),by=.(permno)]
+data_rawa[,acc:=ifelse(is.na(act)|is.na(lct),(ib-oancf)/(10*be),acc)]
+
+# agr
+data_rawa[,at_l1:=shift(at,1,type="lag"),by=.(permno)]
+data_rawa[,agr:=(at-at_l1)/at_l1]
+
+# bm
+# data_rawa['bm'] = data_rawa['be'] / data_rawa['me']
+
+# cfp
+# condlist = [data_rawa['dp'].isnull(),
+#             data_rawa['ib'].isnull()]
+# choicelist = [data_rawa['ib']/data_rawa['me'],
+#               np.nan]
+# data_rawa['cfp'] = np.select(condlist, choicelist, default=(data_rawa['ib']+data_rawa['dp'])/data_rawa['me'])
+
+# ep
+# data_rawa['ep'] = data_rawa['ib']/data_rawa['me']
+
+# ni
+data_rawa[,csho_l1:=shift(csho,1,type="lag"),by=.(permno)]
+data_rawa[,ajex_l1:=shift(ajex,1,type="lag"),by=.(permno)]
+
+data_rawa[,ni:=ifelse(gvkey!=shift(gvkey,1,type="lag"),NA,ifelse(csho*ajex==-Inf,0,log(csho*ajex))-ifelse(csho_l1*ajex_l1==-Inf,0,log(csho_l1*ajex_l1)))]
+
+# op
+data_rawa[,cogs0:=ifelse(is.na(cogs),0,cogs)]
+data_rawa[,xint0:=ifelse(is.na(xint),0,xint)]
+data_rawa[,xsga0:=ifelse(is.na(xsga),0,xsga)]
+
+data_rawa[,op:=ifelse(is.na(revt)|is.na(be),NA,(revt-cogs0-xsga0-xint0)/be)]
+
+# rsup
+data_rawa[,sale_l1:=shift(sale,1,type="lag"),by=.(permno)]
+# data_rawa['rsup'] = (data_rawa['sale']-data_rawa['sale_l1'])/data_rawa['me']
+
+# cash
+data_rawa[,cash:=che/at]
+
+# lev
+# data_rawa['lev'] = data_rawa['lt']/data_rawa['me']
+
+# sp
+# data_rawa['sp'] = data_rawa['sale']/data_rawa['me']
+
+# rd_sale
+data_rawa[,rd_sale:=xrd/sale]
+
+# rdm
+# data_rawa['rdm'] = data_rawa['xrd']/data_rawa['me']
+
+# adm hxz adm
+# data_rawa['adm'] = data_rawa['xad']/data_rawa['me']
+
+# gma
+data_rawa[,gma:=(revt-cogs)/at_l1]
+
+# chcsho
+data_rawa[,chcsho:=(csho/csho_l1)-1]
+
+# lgr
+data_rawa[,lt_l1:=shift(lt,1,type="lag"),by=.(permno)]
+data_rawa[,lgr:=(lt/lt_l1)-1]
+
+# pctacc
+data_rawa[,che_l1:=shift(che,1,type="lag"),by=.(permno)]
+data_rawa[,dlc_l1:=shift(dlc,1,type="lag"),by=.(permno)]
+data_rawa[,txp_l1:=shift(txp,1,type="lag"),by=.(permno)]
+
+data_rawa[,pctacc:=ifelse(ib==0,(ib-oancf)/0.01,(ib-oancf)/abs(ib))]
+data_rawa[,pctacc:=ifelse(is.na(oancf)&ib!=0,((act-act_l1)-(che-che_l1)-(dlc-dlc_l1)-(txp-txp_l1)-dp)/abs(ib),pctacc)]
+data_rawa[,pctacc:=ifelse(is.na(oancf)&ib==0,((act-act_l1)-(che-che_l1)-(dlc-dlc_l1)-(txp-txp_l1)-dp),pctacc)]
+
+# sgr
+data_rawa[,sgr:=(sale/sale_l1)-1]
+
+# chato
+data_rawa[,at_l2:=shift(at,2,type="lag"),by=.(permno)]
+data_rawa[,chato:=sale/((at+at_l1)/2)-sale_l1/((at+at_l2)/2)]
+
+# chtx
+data_rawa[,txt_l1:=shift(txt,1,type="lag"),by=.(permno)]
+data_rawa[,chtx:=(txt-txt_l1)/at_l1]
+
+# noa
+data_rawa[,noa:=(at-che-ifelse(is.na(ivao),0,ivao))-(at-ifelse(is.na(dlc),0,dlc)-ifelse(is.na(dltt),0,dltt)-ifelse(is.na(mib),0,mib)-ifelse(is.na(pstk),0,pstk)-ceq)/at_l1]
+
+
+# rna
+data_rawa[,noa_l1:=shift(noa,1,type="lag"),by=.(permno)]
+data_rawa[,rna:=oiadp/noa_l1]
+
+# pm
+data_rawa[,pm:=oiadp/sale]
+
+# ato
+data_rawa[,ato:=sale/noa_l1]
+
+# depr
+data_rawa[,depr:=dp/ppent]
+
+# invest
+data_rawa[,ppent_l1:=shift(ppent,1,type="lag"),by=.(permno)]
+data_rawa[,invt_l1:=shift(invt,1,type="lag"),by=.(permno)]
+
+data_rawa[,invest:=ifelse(is.na(ppegt),((ppent-ppent_l1)+(invt-invt_l1))/at_l1,((ppegt-ppent_l1)+(invt-invt_l1)))/at_l1]
+
+
+
+# egr
+data_rawa[,ceq_l1:=shift(ceq,1,type="lag"),by=.(permno)]
+data_rawa[,egr:=(ceq-ceq_l1)/ceq_l1]
+
+# cashdebt
+data_rawa[,cashdebt:=(ib+dp)/((lt+lt_l1)/2)]
+
+# rd
+# if ((xrd/at)-(lag(xrd/lag(at))))/(lag(xrd/lag(at))) >.05 then rd=1 else rd=0
+data_rawa[,xrd_at_l1:=xrd/at_l1]
+data_rawa[,xrd_at_l1_l1:=shift(xrd_at_l1,1,type="lag"),by=.(permno)]
+
+data_rawa[,rd:=ifelse((xrd/at-xrd_at_l1_l1)/xrd_at_l1_l1>0.05,1,0)]
+
+# roa
+data_rawa[,roa:=ni/((at+at_l1)/2)]
+
+# roe
+data_rawa[,roe:=ib/ceq_l1]
+
+# dy
+# data_rawa['dy'] = data_rawa['dvt']/data_rawa['me']
+```
+
+```{r}
+################## Added on 2020.07.28 ##################
+
+# roic
+data_rawa[,roic:=(ebit-nopi)/(ceq+lt-che)]
+
+# chinv
+data_rawa[,chinv:=(invt-invt_l1)/((at+at_l2)/2)]
+
+# pchsale_pchinvt
+data_rawa[,pchsale_pchinvt:=(sale-sale_l1)/sale_l1-(invt-invt_l1)/invt_l1]
+
+# pchsale_pchrect
+data_rawa[,rect_l1:=shift(rect,1,type="lag"),by=.(permno)]
+data_rawa[,pchsale_pchrect:=(sale-sale_l1)/sale_l1-(rect-rect_l1)/rect_l1]
+
+# pchgm_pchsale
+data_rawa[,cogs_l1:=shift(cogs,1,type="lag"),by=.(permno)]
+data_rawa[,pchgm_pchsale:=((sale-cogs)-(sale_l1-cogs_l1))/(sale_l1-cogs_l1)-(sale-sale_l1)/sale]
+
+# pchsale_pchxsga
+data_rawa[,xsga_l1:=shift(xsga,1,type="lag"),by=.(permno)]
+data_rawa[,pchsale_pchxsga:=(sale-sale_l1)/(sale_l1)-(xsga-xsga_l1)/xsga_l1]
+
+# pchdepr
+data_rawa[,dp_l1:=shift(dp,1,type="lag"),by=.(permno)]
+data_rawa[,pchdepr:=((dp/ppent)-(dp_l1/ppent_l1))/(dp_l1/ppent)]
+
+# chadv
+data_rawa[,xad_l1:=shift(xad,1,type="lag"),by=.(permno)]
+data_rawa[,chadv:=(log(xad+1)-log(xad_l1+1))]
+
+# pchcapx
+data_rawa[,capx_l1:=shift(capx,1,type="lag"),by=.(permno)]
+data_rawa[,pchcapx:=(capx-capx_l1)/capx_l1]
+
+# grcapx
+data_rawa[,capx_l2:=shift(capx,2,type="lag"),by=.(permno)]
+data_rawa[,grcapx:=(capx-capx_l2)/capx_l2]
+
+# grGW
+data_rawa[,gdwl_l1:=shift(gdwl,1,type="lag"),by=.(permno)]
+data_rawa[,grGW:=(gdwl-gdwl_l1)/gdwl]
+
+data_rawa[,grGW:=ifelse(gdwl==0|is.na(gdwl),0,grGW)]
+data_rawa[,grGW:=ifelse(!is.na(gdwl)&gdwl!=0&is.na(grGW),1,grGW)]
+
+# currat
+data_rawa[,currat:=act/lct]
+
+# pchcurrat
+data_rawa[,pchcurrat:=((act/lct)-(act_l1-lct_l1))/(act_l1/lct_l1)]
+
+# quick
+data_rawa[,quick:=(act-invt)/lct]
+
+# pchquick
+data_rawa[,pchquick:=((act-invt)/lct-(act_l1-invt_l1)/lct_l1)/((act_l1-invt_l1)/lct_l1)]
+
+# salecash
+data_rawa[,salecash:=sale/che]
+
+# salerec
+data_rawa[,salerec:=sale/rect]
+
+# saleinv
+data_rawa[,saleinv:=sale/invt]
+
+# pchsaleinv
+data_rawa[,pchsaleinv:=((sale/invt)-(sale_l1-invt_l1))/(sale_l1/invt_l1)]
+
+# realestate
+data_rawa[,realestate:=(fatb+fatl)/ppegt]
+data_rawa[,realestate:=ifelse(is.na(ppegt),(fatb+fatl)/ppent,realestate)]
+
+# obklg
+data_rawa[,obklg:=ob/((at+at_l1)/2)]
+
+# chobklg
+data_rawa[,ob_l1:=shift(ob,1,type="lag"),by=.(permno)]
+data_rawa[,chobklg:=(ob-ob_l1)/((at+at_l1)/2)]
+
+# grltnoa
+data_rawa[,aco_l1:=shift(aco,1,type="lag"),by=.(permno)]
+data_rawa[,intan_l1:=shift(intan,1,type="lag"),by=.(permno)]
+data_rawa[,ao_l1:=shift(ao,1,type="lag"),by=.(permno)]
+data_rawa[,ap_l1:=shift(ap,1,type="lag"),by=.(permno)]
+data_rawa[,lco_l1:=shift(lco,1,type="lag"),by=.(permno)]
+data_rawa[,lo_l1:=shift(lo,1,type="lag"),by=.(permno)]
+data_rawa[,rect_l1:=shift(rect,1,type="lag"),by=.(permno)]
+
+data_rawa[,grltnoa:=(rect+invt+ppent+aco+intan+ao-ap-lco-lo)-(rect_l1+invt_l1+ppent_l1+aco_l1+intan_l1+ao_l1-ap_l1-lco_l1-lo_l1)-(rect-rect_l1+invt-invt_l1+aco-aco_l1-(ap-ap_l1+lco-lco_l1)-dp)/((at+at_l1)/2)]
+
+# conv
+data_rawa[,conv:=dc/dltt]
+
+# chdrc
+data_rawa[,dr_l1:=shift(dr,1,type="lag"),by=.(permno)]
+data_rawa[,chdrc:=(dr-dr_l1)/((at+at_l1)/2)]
+
+# rdbias
+data_rawa[,xrd_l1:=shift(xrd,1,type="lag"),by=.(permno)]
+data_rawa[,rdbias:=(xrd/xrd_l1)-1-ib/ceq_l1]
+
+# operprof
+data_rawa[,operprof:=(revt-cogs-xsga0-xint0)/ceq_l1]
+
+# cfroa
+data_rawa[,cfroa:=(oancf)/((at+at_l1)/2)]
+data_rawa[,cfroa:=ifelse(is.na(oancf),(ib+dp)/((at+at_l1)/2),cfroa)]
+
+# xrdint
+data_rawa[,xrdint:=(xrd)/((at+at_l1)/2)]
+
+# capxint
+data_rawa[,capxint:=(capx)/((at+at_l1)/2)]
+
+# xadint
+data_rawa[,xadint:=(xad)/((at+at_l1)/2)]
+
+# chpm
+data_rawa[,ib_l1:=shift(ib,1,type="lag"),by=.(permno)]
+data_rawa[,chpm:=(ib/sale)-(ib_l1/sale_l1)]
+
+# ala
+data_rawa[,gdwl:=ifelse(is.na(gdwl),0,gdwl)]
+data_rawa[,intan:=ifelse(is.na(intan),0,intan)]
+data_rawa[,ala:=che+0.75*(act-che)-0.5*(at-act-gdwl-intan)]
+
+# alm
+data_rawa[,alm:=ala/(at+prcc_f*csho-ceq)]
+
+# hire
+data_rawa[,emp_l1:=shift(emp,1,type="lag"),by=.(permno)]
+data_rawa[,hire:=(emp-emp_l1)/emp_l1]
+data_rawa[,hire:=ifelse(is.na(emp)|is.na(emp_l1),0,hire)]
+
+# herf
+data_rawa[,sic:=as.numeric(sic)]
+ffi49(data_rawa)
+data_rawa[is.na(ffi49),ffi49:=49]
+
+data_rawa[,indsale:=sum(na.omit(sale)),by=.(datadate,ffi49)]
+data_rawa[,herf:=(sale/indsale)*(sale/indsale)]
+
+data_rawa[,herf:=sum(na.omit(herf)),by=.(datadate,ffi49)]
+```
+
+```{r}
+#######################################################################################################################
+#                                              Compustat Quarterly Raw Info                                           #
+#######################################################################################################################
+wrds <- dbConnect(Postgres(),
+                  host='wrds-pgdata.wharton.upenn.edu',
+                  port= ,#please refer to WRDS
+                  dbname='wrds',
+                  sslmode='require',
+                  user= )#please input your personal account
+res <- dbSendQuery(wrds, "
+                     /*header info*/
+                    select c.gvkey, f.cusip, f.datadate, f.fyearq,  substr(c.sic,1,2) as sic2, c.sic, f.fqtr, f.rdq,
+
+                    /*income statement*/
+                    f.ibq, f.saleq, f.txtq, f.revtq, f.cogsq, f.xsgaq, f.revty, f.cogsy, f.saley,
+
+                    /*balance sheet items*/
+                    f.atq, f.actq, f.cheq, f.lctq, f.dlcq, f.ppentq, f.ppegtq,
+
+                    /*others*/
+                    abs(f.prccq) as prccq, abs(f.prccq)*f.cshoq as mveq_f, f.ceqq, f.seqq, f.pstkq, f.ltq,
+                    f.pstkrq, f.gdwlq, f.intanq, f.mibq, f.oiadpq, f.ivaoq,
+                    
+                    /* v3 my formula add*/
+                    f.ajexq, f.cshoq, f.txditcq, f.npq, f.xrdy, f.xrdq, f.dpq, f.xintq, f.invtq, f.scstkcy, f.niq,
+                    f.oancfy, f.dlttq, f.rectq, f.acoq, f.apq, f.lcoq, f.loq, f.aoq
+
+                    from comp.fundq as f
+                    left join comp.company as c
+                    on f.gvkey = c.gvkey
+
+                    /*get consolidated, standardized, industrial format statements*/
+                    where f.indfmt = 'INDL' 
+                    and f.datafmt = 'STD'
+                    and f.popsrc = 'D'
+                    and f.consol = 'C'
+                    and f.datadate >= '01/01/1959'
+                    ")
+comp <- dbFetch(res, n = -1)
+comp <- as.data.table(comp)
+dbClearResult(res)
+
+# comp['cusip6'] = comp['cusip'].str.strip().str[0:6]
+comp <- comp[!is.na(ibq)]
+
+# sort and clean up
+comp <- comp[order(gvkey,datadate)]
+comp[,cshoq:=ifelse(cshoq==0,NA,cshoq)]
+comp[,ceqq:=ifelse(ceqq==0,NA,ceqq)]
+comp[,atq:=ifelse(atq==0,NA,atq)]
+comp <- comp[!is.na(atq)]
+```
+
+```{r}
+#CCM Block
+wrds <- dbConnect(Postgres(),
+                  host='wrds-pgdata.wharton.upenn.edu',
+                  port= ,#please refer to WRDS
+                  dbname='wrds',
+                  sslmode='require',
+                  user= )#please input your personal account
+res <- dbSendQuery(wrds, "
+                  select gvkey, lpermno as permno, linktype, linkprim, 
+                  linkdt, linkenddt
+                  from crsp.ccmxpf_linktable
+                  where substr(linktype,1,1)='L'
+                  and (linkprim ='C' or linkprim='P')
+                    ")
+ccm <- dbFetch(res, n = -1)
+dbClearResult(res)
+ccm <- as.data.table(ccm)
+
+ccm[,linkenddt:=as.Date(ifelse(is.na(linkenddt),today(),linkenddt))]
+ccm1 <- merge(comp,ccm,by="gvkey")
+
+ccm1[,datadate:=as.Date(datadate)]
+ccm1[,yearend:=as.Date(paste0(substr(datadate,1,4),"-12-31"))]
+ccm1[,jdate:=rollforward(datadate %m+% months(4))] #rollforward rolls to the last day of the current month
+
+# deal with ibq to make it as up-to-date as possible
+ccm1[,rdq:=rollforward(rdq)]
+ccm1[,rdq:=as.Date(ifelse(is.na(rdq),jdate,rdq))]
+ccm1[,rdq_temp:=shift(rdq,1,type="lead"),by=.(permno)]  # compare next quarter's announcement date with jdate
+ccm1[,rdq_temp:=as.Date(ifelse(is.na(rdq_temp),jdate,rdq_temp))] # if rdq is NaN, let it be jdate
+ccm1[,ibq_diff:=jdate-rdq_temp]  # compare next quarter's announcement date with jdate
+# ccm1[ibq_diff>=0,.(ibq_diff,jdate,rdq_temp)]
+ccm1[,ibq_new:=shift(ibq,1,type="lead"),by=.(permno)]  # next quarter's ibq
+setnames(ccm1,"ibq","ibq_old")  # original ibq
+
+#if the announcement date is same or in front of jdate, we can use the up-to-date ibq. otherwise, we consider the up-to-date ibq is not available and still use the lag-4-months ibq
+ccm1[,ibq:=ifelse(ibq_diff>=0,ibq_new,ibq_old)]
+ccm1[,ibq:=ifelse(is.na(ibq),ibq_old,ibq)]
+# for most recent record we can only use the lag-4-months ibq
+# ccm[,linkdt:=as.Date(linkdt)]
+# ccm[,linkenddt:=as.Date(linkenddt)]
+
+ccm2 <- ccm1[jdate>=linkdt&jdate<=linkenddt]
+
+# link comp and crsp
+data_rawq <- crsp2[ccm2,on=.(permno,jdate),nomatch=0]
+
+# filter exchcd & shrcd
+data_rawq <- data_rawq[(exchcd==1|exchcd==2|exchcd==3)&(shrcd==10|shrcd==11)]
+# count single stock years
+# data_rawq['count'] = data_rawq.groupby(['gvkey']).cumcount()
+data_rawq[,temp:=1:.N,by=.(datadate,permno,linkprim)]
+data_rawq <- data_rawq[temp==1]
+data_rawq[,temp:=.N:1,by=.(permno,yearend,datadate)]
+data_rawq <- data_rawq[temp==1]
+data_rawq[,temp:=NULL]
+data_rawq <- data_rawq[order(permno,jdate)]
+```
+
+```{r}
+# process Market Equity
+#Note: me is CRSP market equity, mve_f is Compustat market equity. Please choose the me below.
+
+data_rawq[,me:=me/1000] # CRSP ME
+# data_rawa['me'] = data_rawa['mve_f']  # Compustat ME
+
+# there are some ME equal to zero since this company do not have price or shares data, we drop these observations
+data_rawq[,me:=ifelse(me==0,NA,me)]
+data_rawq <- data_rawq[!is.na(me)]
+
+# count single stock years
+# data_rawa['count'] = data_rawa.groupby(['gvkey']).cumcount()
+```
+
+```{r}
+#######################################################################################################################
+#                                                   Quarterly Variables                                               #
+#######################################################################################################################
+# prepare be
+data_rawq[,beq:=ifelse(seqq>0,seqq+txditcq-pstkq,NA)]
+data_rawq[,beq:=ifelse(beq<=0,NA,beq)]
+
+# dy
+# data_rawq['me_l1'] = data_rawq.groupby(['permno'])['me'].shift(1)
+# data_rawq['retdy'] = data_rawq['ret'] - data_rawq['retx']
+# data_rawq['mdivpay'] = data_rawq['retdy']*data_rawq['me_l1']
+#
+# data_rawq['dy'] = ttm12(series='mdivpay', df=data_rawq)/data_rawq['me']
+
+# chtx
+data_rawq[,txtq_l4:=shift(txtq,4,type="lag"),by=.(permno)]
+data_rawq[,atq_l4:=shift(atq,4,type="lag"),by=.(permno)]
+data_rawq[,chtx:=(txtq-txtq_l4)/atq_l4]
+
+# roa
+data_rawq[,atq_l1:=shift(atq,1,type="lag"),by=.(permno)]
+data_rawq[,roa:=ibq/atq_l1]
+
+# cash
+data_rawq[,cash:=cheq/atq]
+
+# acc
+data_rawq[,actq_l4:=shift(actq,4,type="lag"),by=.(permno)]
+data_rawq[,lctq_l4:=shift(lctq,4,type="lag"),by=.(permno)]
+data_rawq[,npq_l4:=shift(npq,4,type="lag"),by=.(permno)]
+
+data_rawq[,acc:=ifelse(is.na(npq),((actq-lctq)-(actq_l4-lctq_l4))/10*beq,(actq-lctq+npq)-(actq_l4-lctq_l4+npq_l4)/10*beq)]
+data_rawq[,acc:=ifelse(is.na(actq)|is.na(lctq),NA,acc)]
+
+# bm
+# data_rawq['bm'] = data_rawq['beq']/data_rawq['me']
+
+# cfp
+data_rawq[,ibq4:=frollsum(ibq,4),by=.(permno)]
+data_rawq[,dpq4:=frollsum(dpq,4),by=.(permno)]
+
+# data_rawq['cfp'] = np.where(data_rawq['dpq'].isnull(),
+#                             data_rawq['ibq4']/data_rawq['me'],
+#                             (data_rawq['ibq4']+data_rawq['dpq4'])/data_rawq['me'])
+
+# ep
+# data_rawq['ep'] = data_rawq['ibq4']/data_rawq['me']
+
+# agr
+data_rawq[,agr:=(atq-atq_l4)/atq_l4]
+
+# ni
+data_rawq[,cshoq_l4:=shift(cshoq,4,type="lag"),by=.(permno)]
+data_rawq[,ajexq_l4:=shift(ajexq,4,type="lag"),by=.(permno)]
+data_rawq[,ni:=ifelse(is.na(cshoq),NA,ifelse(cshoq*ajexq==-Inf,0,log(cshoq*ajexq))-ifelse(cshoq_l4*ajexq_l4==-Inf,0,log(cshoq_l4*ajexq_l4)))]
+
+# op
+data_rawq[,xintq0:=ifelse(is.na(xintq),0,xintq)]
+data_rawq[,xsgaq0:=ifelse(is.na(xsgaq),0,xsgaq)]
+data_rawq[,beq_l4:=shift(beq,4,type="lag"),by=.(permno)]
+
+data_rawq[,op:=(frollsum(revtq,4)-frollsum(cogsq,4)-frollsum(xsgaq0,4)-frollsum(xintq0,4))/beq_l4,by=.(permno)]
+
+# chcsho
+data_rawq[,chcsho:=(cshoq/cshoq_l4)-1]
+
+# cashdebt
+data_rawq[,ltq_l4:=shift(ltq,4,type="lag"),by=.(permno)]
+data_rawq[,cashdebt:=(frollsum(ibq,4)+frollsum(dpq,4))/((ltq+ltq_l4)/2),by=.(permno)]
+
+# rd
+data_rawq[,xrdq4:=frollsum(xrdq,4),by=.(permno)]
+data_rawq[,xrdq4:=ifelse(is.na(xrdq4),xrdy,xrdq4)]
+
+data_rawq[,xrdq4_atq_l4:=xrdq4/atq_l4]
+data_rawq[,xrdq4_atq_l4_l4:=shift(xrdq4_atq_l4,4,type="lag"),by=.(permno)]
+data_rawq[,rd:=ifelse(((xrdq4/atq)-xrdq4_atq_l4_l4)/xrdq4_atq_l4_l4>0.05,1,0)]
+
+# pctacc
+data_rawq[,pctacc:=ifelse(is.na(npq),((actq-lctq)-(actq_l4-lctq_l4))/abs(frollsum(ibq,4)),((actq-lctq+npq)-(actq_l4-lctq_l4+npq_l4))/abs(frollsum(ibq,4))),by=.(permno)]
+data_rawq[,pctacc:=ifelse(is.na(actq)|is.na(lctq),NA,pctacc)]
+
+# gma
+data_rawq[,revtq4:=frollsum(revtq,4),by=.(permno)]
+data_rawq[,cogsq4:=frollsum(cogsq,4),by=.(permno)]
+data_rawq[,gma:=(revtq4-cogsq4)/atq_l4]
+
+# lev
+# data_rawq['lev'] = data_rawq['ltq']/data_rawq['me']
+
+# rdm
+# data_rawq['rdm'] = data_rawq['xrdq4']/data_rawq['me']
+
+# sgr
+data_rawq[,saleq4:=frollsum(saleq,4),by=.(permno)]
+data_rawq[,saleq4:=ifelse(is.na(saleq4),saley,saleq4)]
+
+data_rawq[,saleq4_l4:=shift(saleq4,4,type="lag"),by=.(permno)]
+data_rawq[,sgr:=(saleq4/saleq4_l4)-1]
+
+# sp
+# data_rawq['sp'] = data_rawq['saleq4']/data_rawq['me']
+
+# invest
+data_rawq[,ppentq_l4:=shift(ppentq,4,type="lag"),by=.(permno)]
+data_rawq[,invtq_l4:=shift(invtq,4,type="lag"),by=.(permno)]
+data_rawq[,ppegtq_l4:=shift(ppegtq,4,type="lag"),by=.(permno)]
+
+data_rawq[,invest:=ifelse(is.na(ppegtq),((ppentq-ppentq_l4)+(invtq-invtq_l4))/atq_l4,((ppegtq-ppegtq_l4)+(invtq-invtq_l4))/atq_l4)]
+
+# rd_sale
+data_rawq[,rd_sale:=xrdq4/saleq4]
+
+# lgr
+data_rawq[,lgr:=(ltq/ltq_l4)-1]
+
+# depr
+data_rawq[,depr:=frollsum(dpq,4)/ppentq,by=.(permno)]
+
+# egr
+data_rawq[,ceqq_l4:=shift(ceqq,4,type="lag"),by=.(permno)]
+data_rawq[,egr:=(ceqq-ceqq_l4)/ceqq_l4]
+
+# chpm
+data_rawq[,ibq4_l1:=shift(ibq4,1,type="lag"),by=.(permno)]
+data_rawq[,saleq4_l1:=shift(saleq4,1,type="lag"),by=.(permno)]
+
+data_rawq[,chpm:=(ibq4/saleq4)-(ibq4_l1/saleq4_l1)]
+
+# chato
+data_rawq[,atq_l8:=shift(atq,8,type="lag"),by=.(permno)]
+data_rawq[,chato:=saleq4/((atq+atq_l4)/2)-saleq4_l4/((atq_l4+atq_l8)/2)]
+
+# noa
+data_rawq[,ivaoq:=ifelse(is.na(ivaoq),0,1)]
+data_rawq[,dlcq:=ifelse(is.na(dlcq),0,1)]
+data_rawq[,dlttq:=ifelse(is.na(dlttq),0,1)]
+data_rawq[,mibq:=ifelse(is.na(mibq),0,1)]
+data_rawq[,pstkq:=ifelse(is.na(pstkq),0,1)]
+data_rawq[,noa:=(atq-cheq-ivaoq)-(atq-dlcq-dlttq-mibq-pstkq-ceqq)/atq_l4]
+
+# rna
+data_rawq[,noa_l4:=shift(noa,4,type="lag"),by=.(permno)]
+data_rawq[,rna:=oiadpq/noa_l4]
+
+# pm
+data_rawq[,pm:=oiadpq/saleq]
+
+# ato
+data_rawq[,ato:=saleq/noa_l4]
+
+# roe
+data_rawq[,ceqq_l1:=shift(ceqq,1,type="lag"),by=.(permno)]
+data_rawq[,roe:=ibq/ceqq_l1]
+```
+
+```{r}
+################################## New Added ##################################
+
+# grltnoa
+data_rawq[,rectq_l4:=shift(rectq,4,type="lag"),by=.(permno)]
+data_rawq[,acoq_l4:=shift(acoq,4,type="lag"),by=.(permno)]
+data_rawq[,apq_l4:=shift(apq,4,type="lag"),by=.(permno)]
+data_rawq[,lcoq_l4:=shift(lcoq,4,type="lag"),by=.(permno)]
+data_rawq[,loq_l4:=shift(loq,4,type="lag"),by=.(permno)]
+data_rawq[,invtq_l4:=shift(invtq,4,type="lag"),by=.(permno)]
+data_rawq[,ppentq_l4:=shift(ppentq,4,type="lag"),by=.(permno)]
+data_rawq[,atq_l4:=shift(atq,4,type="lag"),by=.(permno)]
+
+data_rawq[,grltnoa:=((rectq+invtq+ppentq+acoq+intanq+aoq-apq-lcoq-loq)-(rectq_l4+invtq_l4+ppentq_l4+acoq_l4-apq_l4-lcoq_l4-loq_l4)-(rectq-rectq_l4+invtq-invtq_l4+acoq-(apq-apq_l4+lcoq-lcoq_l4)-frollsum(dpq,4)))/((atq+atq_l4)/2),by=.(permno)]
+
+# scal
+# condlist = [data_rawq['seqq'].isnull(),
+#             data_rawq['seqq'].isnull() & (data_rawq['ceqq'].isnull() | data_rawq['pstk'].isnull())]
+# choicelist = [data_rawq['ceqq']+data_rawq['pstk'],
+#               data_rawq['atq']-data_rawq['ltq']]
+# data_rawq['scal'] = np.select(condlist, choicelist, default=data_rawq['seqq'])
+
+# ala
+data_rawq[,gdwlq:=ifelse(is.na(gdwlq),0,gdwlq)]
+data_rawq[,intanq:=ifelse(is.na(intanq),0,intanq)]
+data_rawq[,ala:=cheq+0.75*(actq-cheq)+0.5*(atq-actq-gdwlq-intanq)]
+
+# alm
+# data_rawq['alm'] = data_rawq['ala']/(data_rawq['atq']+data_rawq['me']-data_rawq['ceqq'])
+
+# rsup
+data_rawq[,saleq_l4:=shift(saleq,4,type="lag"),by=.(permno)]
+# data_rawq['rsup'] = (data_rawq['saleq'] - data_rawq['saleq_l4'])/data_rawq['me']
+
+# stdsacc
+data_rawq[,actq_l1:=shift(actq,1,type="lag"),by=.(permno)]
+data_rawq[,cheq_l1:=shift(cheq,1,type="lag"),by=.(permno)]
+data_rawq[,lctq_l1:=shift(lctq,1,type="lag"),by=.(permno)]
+data_rawq[,dlcq_l1:=shift(dlcq,1,type="lag"),by=.(permno)]
+
+data_rawq[,sacc:=((actq-actq_l1-(cheq-cheq_l1))-((lctq-lctq_l1)-(dlcq-dlcq_l1)))/saleq]
+data_rawq[,sacc:=ifelse(saleq<=0,((actq-actq_l1-(cheq-cheq_l1))-((lctq-lctq_l1)-(dlcq-dlcq_l1)))/0.01,sacc)]
+
+
+data_rawq[,no_mark:=1:.N,by=.(permno)]
+data_rawq[,stdacc:=frollapply(sacc,16,sd),by=.(permno)]
+#no data for lag15, hence i should be subtracted by 1
+for(i in 3:16){
+  data_rawq[,temp:=frollapply(sacc,i-1,sd),by=.(permno)]
+  data_rawq[no_mark==i,stdacc:=temp]
+}
+data_rawq[,temp:=NULL]
+data_rawq[,no_mark:=NULL]
+# sgrvol
+# data_rawq['sgrvol'] = chars_std(0, 15, data_rawq, 'rsup')
+
+# roavol
+data_rawq[,no_mark:=1:.N,by=.(permno)]
+data_rawq[,roavol:=frollapply(roa,16,sd),by=.(permno)]
+
+for(i in 3:16){
+  data_rawq[,temp:=frollapply(roa,i-1,sd),by=.(permno)]
+  data_rawq[no_mark==i,roavol:=temp]
+}
+data_rawq[,temp:=NULL]
+data_rawq[,no_mark:=NULL]
+
+# stdcf
+data_rawq[,scf:=(ibq/saleq)-sacc]
+data_rawq[,scf:=ifelse(saleq<=0,(ibq/0.01)-sacc,sacc)]
+
+data_rawq[,no_mark:=1:.N,by=.(permno)]
+data_rawq[,stdcf:=frollapply(scf,16,sd),by=.(permno)]
+
+for(i in 3:16){
+  data_rawq[,temp:=frollapply(scf,i-1,sd),by=.(permno)]
+  data_rawq[no_mark==i,stdcf:=temp]
+}
+data_rawq[,temp:=NULL]
+data_rawq[,no_mark:=NULL]
+
+# cinvest
+data_rawq[,ppentq_l1:=shift(ppentq,1,type="lag"),by=.(permno)]
+data_rawq[,ppentq_l2:=shift(ppentq,2,type="lag"),by=.(permno)]
+data_rawq[,ppentq_l3:=shift(ppentq,3,type="lag"),by=.(permno)]
+data_rawq[,ppentq_l4:=shift(ppentq,4,type="lag"),by=.(permno)]
+data_rawq[,saleq_l1:=shift(saleq,1,type="lag"),by=.(permno)]
+data_rawq[,saleq_l2:=shift(saleq,2,type="lag"),by=.(permno)]
+data_rawq[,saleq_l3:=shift(saleq,3,type="lag"),by=.(permno)]
+
+data_rawq[,c_temp1:=(ppentq_l1-ppentq_l2)/saleq_l1]
+data_rawq[,c_temp2:=(ppentq_l2-ppentq_l3)/saleq_l2]
+data_rawq[,c_temp3:=(ppentq_l3-ppentq_l4)/saleq_l3]
+
+data_rawq[,cinvest:=((ppentq-ppentq_l1)/saleq)-rowMeans(.SD,na.rm=T),.SDcol=c('c_temp1','c_temp2','c_temp3')] #cross column mean, multi-column mean, mean of multiple rows
+
+data_rawq[,c_temp1:=(ppentq_l1-ppentq_l2)/0.01]
+data_rawq[,c_temp2:=(ppentq_l2-ppentq_l3)/0.01]
+data_rawq[,c_temp3:=(ppentq_l3-ppentq_l4)/0.01]
+
+data_rawq[,cinvest:=ifelse(saleq<=0,((ppentq-ppentq_l1)/0.01)-rowMeans(.SD,na.rm=T),cinvest),.SDcol=c('c_temp1','c_temp2','c_temp3')]
+
+data_rawq[,c('c_temp1','c_temp2','c_temp3'):=NULL]
+
+# nincr
+data_rawq[,ibq_l1:=shift(ibq,1,type="lag"),by=.(permno)]
+data_rawq[,ibq_l2:=shift(ibq,2,type="lag"),by=.(permno)]
+data_rawq[,ibq_l3:=shift(ibq,3,type="lag"),by=.(permno)]
+data_rawq[,ibq_l4:=shift(ibq,4,type="lag"),by=.(permno)]
+data_rawq[,ibq_l5:=shift(ibq,5,type="lag"),by=.(permno)]
+data_rawq[,ibq_l6:=shift(ibq,6,type="lag"),by=.(permno)]
+data_rawq[,ibq_l7:=shift(ibq,7,type="lag"),by=.(permno)]
+data_rawq[,ibq_l8:=shift(ibq,8,type="lag"),by=.(permno)]
+
+data_rawq[,nincr_temp1:=ifelse(ibq>ibq_l1,1,0)]
+data_rawq[,nincr_temp2:=ifelse(ibq_l1>ibq_l2,1,0)]
+data_rawq[,nincr_temp3:=ifelse(ibq_l2>ibq_l3,1,0)]
+data_rawq[,nincr_temp4:=ifelse(ibq_l3>ibq_l4,1,0)]
+data_rawq[,nincr_temp5:=ifelse(ibq_l4>ibq_l5,1,0)]
+data_rawq[,nincr_temp6:=ifelse(ibq_l5>ibq_l6,1,0)]
+data_rawq[,nincr_temp7:=ifelse(ibq_l6>ibq_l7,1,0)]
+data_rawq[,nincr_temp8:=ifelse(ibq_l7>ibq_l8,1,0)]
+
+data_rawq[,nincr:=nincr_temp1+nincr_temp1*nincr_temp2+nincr_temp1*nincr_temp2*nincr_temp3+nincr_temp1*nincr_temp2*nincr_temp3*nincr_temp4+nincr_temp1*nincr_temp2*nincr_temp3*nincr_temp4*nincr_temp5+nincr_temp1*nincr_temp2*nincr_temp3*nincr_temp4*nincr_temp5*nincr_temp6+nincr_temp1*nincr_temp2*nincr_temp3*nincr_temp4*nincr_temp5*nincr_temp6*nincr_temp7+nincr_temp1*nincr_temp2*nincr_temp3*nincr_temp4*nincr_temp5*nincr_temp6*nincr_temp7*nincr_temp8]
+
+data_rawq[,c('ibq_l1', 'ibq_l2', 'ibq_l3', 'ibq_l4', 'ibq_l5', 'ibq_l6', 'ibq_l7', 'ibq_l8', 'nincr_temp1','nincr_temp2', 'nincr_temp3', 'nincr_temp4','nincr_temp5','nincr_temp6', 'nincr_temp7','nincr_temp8'):=NULL]
+
+# performance score
+data_rawq[,niq4:=frollsum(niq,4),by=.(permno)]
+data_rawq[,niq4_l4:=shift(niq4,4,type="lag"),by=.(permno)]
+data_rawq[,dlttq_l4:=shift(dlttq,4,type="lag"),by=.(permno)]
+data_rawq[,p_temp1:=ifelse(niq4>0,1,0)]
+data_rawq[,p_temp2:=ifelse(oancfy>0,1,0)]
+data_rawq[,p_temp3:=ifelse(niq4/atq>niq4_l4/atq_l4,1,0)]
+data_rawq[,p_temp4:=ifelse(oancfy/niq4,1,0)]
+data_rawq[,p_temp5:=ifelse(dlttq/atq<dlttq_l4/atq_l4,1,0)]
+data_rawq[,p_temp6:=ifelse(actq/lctq>actq_l4/lctq_l4,1,0)]
+data_rawq[,cogsq4_l4:=shift(cogsq4,4,type="lag"),by=.(permno)]
+data_rawq[,p_temp7:=ifelse((saleq4-cogsq4/saleq4)>(saleq4_l4-cogsq4_l4/saleq4_l4),1,0)]
+data_rawq[,p_temp8:=ifelse((saleq4/atq)>(saleq4_l4/atq_l4),1,0)]
+data_rawq[,p_temp9:=ifelse(scstkcy==0,1,0)]
+
+data_rawq[,pscore:=rowSums(.SD),.SDcol=c('p_temp1', 'p_temp2', 'p_temp3', 'p_temp4', 'p_temp5', 'p_temp6', 'p_temp7', 'p_temp8','p_temp9')]
+
+data_rawq[,c('p_temp1', 'p_temp2', 'p_temp3', 'p_temp4', 'p_temp5', 'p_temp6', 'p_temp7', 'p_temp8','p_temp9'):=NULL]
+```
+
+```{r}
+#######################################################################################################################
+#                                                       Momentum                                                      #
+#######################################################################################################################
+wrds <- dbConnect(Postgres(),
+                  host='wrds-pgdata.wharton.upenn.edu',
+                  port= ,#please refer to WRDS
+                  dbname='wrds',
+                  sslmode='require',
+                  user= )#please input your personal account
+res <- dbSendQuery(wrds, "
+                    select permno, date, ret, retx, prc, shrout, vol
+                    from crsp.msf
+                    where date >= '01/01/1959'
+                    ")
+crsp_mom <- dbFetch(res, n = -1)
+crsp_mom <- as.data.table(crsp_mom)
+dbClearResult(res)
+
+wrds <- dbConnect(Postgres(),
+                  host='wrds-pgdata.wharton.upenn.edu',
+                  port= ,#please refer to WRDS
+                  dbname='wrds',
+                  sslmode='require',
+                  user= )#please input your personal account
+res <- dbSendQuery(wrds, "
+                    select permno, dlret, dlstdt 
+                    from crsp.msedelist
+                    ")
+dlret <- dbFetch(res, n = -1)
+dlret <- as.data.table(dlret)
+dbClearResult(res)
+```
+
+```{r}
+crsp_mom[,jdate:=rollforward(date)]
+crsp_mom <- crsp_mom[!is.na(ret)&!is.na(retx)&!is.na(prc)]
+
+dlret[,jdate:=rollforward(dlstdt)]
+
+# merge delisting return to crsp return
+crsp_mom <- merge(crsp_mom, dlret,all.x=T, by=c('permno', 'jdate'))
+crsp_mom[,dlret:=ifelse(is.na(dlret),0,dlret)]
+crsp_mom[,ret:=ifelse(is.na(ret),0,ret)]
+crsp_mom[,retadj:=(1+ret)*(1+dlret)-1]
+crsp_mom[,me:=abs(prc)*shrout] # calculate market equity
+
+#note: frollapply applies to current row, meaning that n=60 covers lag59 to current row, since the current return should not be incorporated into the calculation, the denominator should contain the current row and lag row up to lag12.
+crsp_mom[,mom60m:=(frollapply(ret+1,60,prod)/frollapply(ret+1,12,prod))-1,by=.(permno)]
+crsp_mom[,mom12m:=(frollapply(ret+1,12,prod)/frollapply(ret+1,1,prod))-1,by=.(permno)]
+crsp_mom[,mom6m:=(frollapply(ret+1,6,prod)/frollapply(ret+1,1,prod))-1,by=.(permno)]
+crsp_mom[,mom36m:=(frollapply(ret+1,36,prod)/frollapply(ret+1,1,prod))-1,by=.(permno)]
+crsp_mom[,mom1m:=ret,by=.(permno)]
+
+crsp_mom[,seas1a:=shift(ret,11,type="lag"),by=.(permno)]
+crsp_mom[,vol_l1:=shift(vol,1,type="lag"),by=.(permno)]
+crsp_mom[,vol_l2:=shift(vol,2,type="lag"),by=.(permno)]
+crsp_mom[,vol_l3:=shift(vol,3,type="lag"),by=.(permno)]
+crsp_mom[,prc_l2:=shift(prc,2,type="lag"),by=.(permno)]
+
+crsp_mom[,dolvol:=ifelse(vol_l2*prc_l2==Inf|vol_l2*prc_l2==-Inf,NA,log(vol_l2*prc_l2))]
+crsp_mom[,turn:=((vol_l1+vol_l2+vol_l3)/3)/shrout]
+
+# dy
+crsp_mom[,me_l1:=shift(me,1,type="lag"),by=.(permno)]
+crsp_mom[,retdy:=ret-retx]
+crsp_mom[,mdivpay:=retdy*me_l1]
+
+crsp_mom[,dy:=frollsum(mdivpay,12)/me,by=permno]
+
+
+# def moms(start, end, df):
+#     """
+#
+#     :param start: Order of starting lag
+#     :param end: Order of ending lag
+#     :param df: Dataframe
+#     :return: Momentum factor
+#     """
+#     lag = pd.DataFrame()
+#     result = 1
+#     for i in range(start, end):
+#         lag['moms%s' % i] = df.groupby['permno']['ret'].shift(i)
+#         result = result + lag['moms%s' % i]
+#     result = result/11
+#     return result
+#
+#
+# crsp_mom['moms12m'] = moms(1, 12, crsp_mom)
+
+# populate the chars to monthly
+
+# data_rawa
+data_rawa[!is.na(date)&!is.na(ret)&!is.na(retx)&!is.na(me)]
+data_rawa <- merge(crsp_mom,data_rawa,all.x = T,by=.(permno,jdate))
+data_rawa[,datadate:=nafill(datadate,type="nocb"),by=.(permno)]
+
+data_rawa <- data_rawa[(exchcd==1|exchcd==2|exchcd==3)&(shrcd==10|shrcd==11)]
+
+# data_rawq
+data_rawq[!is.na(date)&!is.na(ret)&!is.na(retx)&!is.na(me)]
+data_rawq <- merge(crsp_mom,data_rawq,all.x = T,by=.(permno,jdate))
+data_rawq[,datadate:=nafill(datadate,type="nocb"),by=.(permno)]
+
+data_rawq <- data_rawq[(exchcd==1|exchcd==2|exchcd==3)&(shrcd==10|shrcd==11)]
+```
+
+```{r}
+#######################################################################################################################
+#                                                    Monthly ME                                                       #
+#######################################################################################################################
+
+########################################
+#                Annual                #
+########################################
+
+# bm
+data_rawa[,bm:=be/me]
+
+# bm_ia
+data_rawa[,bm_ind:=mean(na.omit(bm)),by=.(datadate,ffi49)]
+data_rawa[,bm_ia:=bm-bm_ind]
+
+# me_ia
+data_rawa[,me_ind:=mean(na.omit(me)),by=.(datadate,ffi49)]
+data_rawa[,me_ia:=me-me_ind]
+
+# cfp
+data_rawa[,cfp:=ifelse(is.na(dp),ib/me,(ib+dp)/me)]
+data_rawa[,cfp:=ifelse(is.na(ib),NA,cfp)]
+
+# ep
+data_rawa[,ep:=ib/me]
+
+# rsup
+# data_rawa['sale_l1'] = data_rawa.groupby(['permno'])['sale'].shift(1)
+data_rawa[,rsup:=(sale-sale_l1)/me]
+
+# lev
+data_rawa[,lev:=lt/me]
+
+# sp
+data_rawa[,sp:=sale/me]
+
+# rdm
+data_rawa[,rdm:=xrd/me]
+
+# adm hxz adm
+data_rawa[,adm:=xad/me]
+
+# dy
+data_rawa[,dy:=dvt/me]
+
+# Annual Accounting Variables
+data_rawa <- data_rawa[,c('cusip', 'ncusip', 'gvkey', 'permno', 'exchcd', 'shrcd', 'datadate', 'jdate',
+                     'sic', 'ret', 'retx', 'retadj', 'acc', 'agr', 'bm', 'cfp', 'ep', 'ni', 'op',
+                     'rsup', 'cash', 'chcsho',
+                     'rd', 'cashdebt', 'pctacc', 'gma', 'lev', 'rdm', 'adm', 'sgr', 'sp', 'invest', 'roe',
+                     'rd_sale', 'lgr', 'roa', 'depr', 'egr', 'chato', 'chtx', 'noa', 'rna', 'pm', 'ato', 'dy',
+                     'roic', 'chinv', 'pchsale_pchinvt', 'pchsale_pchrect', 'pchgm_pchsale', 'pchsale_pchxsga',
+                     'pchdepr', 'chadv', 'pchcapx', 'grcapx', 'grGW', 'currat', 'pchcurrat', 'quick', 'pchquick',
+                     'salecash', 'salerec', 'saleinv', 'pchsaleinv', 'realestate', 'obklg', 'chobklg', 'grltnoa',
+                     'conv', 'chdrc', 'rdbias', 'operprof', 'capxint', 'xadint', 'chpm', 'ala', 'alm',
+                     'mom1m', 'mom6m', 'mom12m', 'mom60m', 'mom36m', 'seas1a', 'me', 'hire', 'herf', 'bm_ia',
+                     'me_ia', 'turn', 'dolvol')]
+
+########################################
+#               Quarterly              #
+########################################
+# bm
+data_rawq[,bm:=beq/me]
+
+# cfp
+data_rawq[,cfp:=ifelse(is.na(dpq),ibq4/me,(ibq4+dpq4)/me)]
+
+# ep
+data_rawq[,ep:=ibq4/me]
+
+# lev
+data_rawq[,lev:=ltq/me]
+
+# rdm
+data_rawq[,rdm:=xrdq4/me]
+
+# sp
+data_rawq[,sp:=saleq4/me]
+
+# alm
+data_rawq[,alm:=ala/(atq+me-ceqq)]
+
+# rsup
+# data_rawq['saleq_l4'] = data_rawq.groupby(['permno'])['saleq'].shift(4)
+data_rawq[,rsup:=(saleq-saleq_l4)/me]
+# sgrvol
+###check the number
+data_rawq[,no_mark:=1:.N,by=.(permno)]
+data_rawq[,sgrvol:=frollapply(rsup,15,sd),by=.(permno)]
+#no data for the first 4 periods, hence i should be subtracted by 1
+for(i in 6:18){
+  data_rawq[,temp:=frollapply(rsup,i-4,sd),by=.(permno)]
+  data_rawq[no_mark==i,sgrvol:=temp]
+}
+data_rawq[,temp:=NULL]
+data_rawq[,no_mark:=NULL]
+
+
+# Quarterly Accounting Variables
+data_rawq <- data_rawq[,c('gvkey', 'permno', 'datadate', 'jdate', 'sic', 'exchcd', 'shrcd',
+                     'ret', 'retx', 'retadj', 'acc', 'bm', 'cfp',
+                     'ep', 'agr', 'ni', 'op', 'cash', 'chcsho', 'rd', 'cashdebt', 'pctacc', 'gma', 'lev',
+                     'rdm', 'sgr', 'sp', 'invest', 'rd_sale', 'lgr', 'roa', 'depr', 'egr', 'roe',
+                     'chato', 'chpm', 'chtx', 'noa', 'rna', 'pm', 'ato', 'stdcf',
+                     'grltnoa', 'ala', 'alm', 'rsup', 'stdacc', 'sgrvol', 'roavol', 'scf', 'cinvest',
+                     'mom1m', 'mom6m', 'mom12m', 'mom60m', 'mom36m', 'seas1a', 'me', 'pscore', 'nincr',
+                     'turn', 'dolvol')]
+```
+
+```{r}
+ffi49 <- function(dt){
+  dt <- setDT(dt)
+  dt[(100<=sic&sic<=199)|(200<=sic&sic<=299)|(700<=sic&sic<=799)|(910<=sic&sic<=919)|(2048<=sic&sic<=2048),ffi49:=1]
+  dt[(2000<=sic&sic<=2009)|(2010<=sic&sic<=2019)|(2020<=sic&sic<=2029)|(2030<=sic&sic<=2039)|(2040<=sic&sic<=2046)|(2050<=sic&sic<=2059)|(2060<=sic&sic<=2063)|(2070<=sic&sic<=2079)|(2090<=sic&sic<=2092)|(2095<=sic&sic<=2095)|(2098<=sic&sic<=2099),ffi49:=2]
+  dt[(2064<=sic&sic<=2068)|(2086<=sic&sic<=2086)|(2087<=sic&sic<=2087)|(2096<=sic&sic<=2096)|(2097<=sic&sic<=2097),ffi49:=3]
+  dt[(2080<=sic&sic<=2080)|(2082<=sic&sic<=2082)|(2083<=sic&sic<=2083)|(2084<=sic&sic<=2084)|(2085<=sic&sic<=2085),ffi49:=4]
+  dt[(2100<=sic&sic<=2199),ffi49:=5]
+  dt[(920<=sic&sic<=999)|(3650<=sic&sic<=3651)|(3652<=sic&sic<=3652)|(3732<=sic&sic<=3732)|(3930<=sic&sic<=3931)|(3940<=sic&sic<=3949),ffi49:=6]
+  dt[(7800<=sic&sic<=7829)|(7830<=sic&sic<=7833)|(7840<=sic&sic<=7841)|(7900<=sic&sic<=7900)|(7910<=sic&sic<=7911)|(7920<=sic&sic<=7929)|(7930<=sic&sic<=7933)|(7940<=sic&sic<=7949)|(7980<=sic&sic<=7980)|(7990<=sic&sic<=7999),ffi49:=7]
+  dt[(2700<=sic&sic<=2709)|(2710<=sic&sic<=2719)|(2720<=sic&sic<=2729)|(2730<=sic&sic<=2739)|(2740<=sic&sic<=2749)|(2770<=sic&sic<=2771)|(2780<=sic&sic<=2789)|(2790<=sic&sic<=2799),ffi49:=8]
+  dt[(2047<=sic&sic<=2047)|(2391<=sic&sic<=2392)|(2510<=sic&sic<=2519)|(2590<=sic&sic<=2599)|(2840<=sic&sic<=2843)|(2844<=sic&sic<=2844)|(3160<=sic&sic<=3161)|(3170<=sic&sic<=3171)|(3172<=sic&sic<=3172)|(3190<=sic&sic<=3199)|(3229<=sic&sic<=3229)|(3260<=sic&sic<=3260)|(3262<=sic&sic<=3263)|(3269<=sic&sic<=3269)|(3230<=sic&sic<=3231)|(3630<=sic&sic<=3639)|(3750<=sic&sic<=3751)|(3800<=sic&sic<=3800)|(3860<=sic&sic<=3861)|(3870<=sic&sic<=3873)|(3910<=sic&sic<=3911)|(3914<=sic&sic<=3914)|(3915<=sic&sic<=3915)|(3960<=sic&sic<=3962)|(3991<=sic&sic<=3991)|(3995<=sic&sic<=3995),ffi49:=9]
+  dt[(2300<=sic&sic<=2390)|(3020<=sic&sic<=3021)|(3100<=sic&sic<=3111)|(3130<=sic&sic<=3131)|(3140<=sic&sic<=3149)|(3150<=sic&sic<=3151)|(3963<=sic&sic<=3965),ffi49:=10]
+  dt[(8000<=sic&sic<=8099),ffi49:=11]
+  dt[(3693<=sic&sic<=3693)|(3840<=sic&sic<=3849)|(3850<=sic&sic<=3851),ffi49:=12]
+  dt[(2830<=sic&sic<=2830)|(2831<=sic&sic<=2831)|(2833<=sic&sic<=2833)|(2834<=sic&sic<=2834)|(2835<=sic&sic<=2835)|(2836<=sic&sic<=2836),ffi49:=13]
+  dt[(2800<=sic&sic<=2809)|(2810<=sic&sic<=2819)|(2820<=sic&sic<=2829)|(2850<=sic&sic<=2859)|(2860<=sic&sic<=2869)|(2870<=sic&sic<=2879)|(2890<=sic&sic<=2899),ffi49:=14]
+  dt[(3031<=sic&sic<=3031)|(3041<=sic&sic<=3041)|(3050<=sic&sic<=3053)|(3060<=sic&sic<=3069)|(3070<=sic&sic<=3079)|(3080<=sic&sic<=3089)|(3090<=sic&sic<=3099),ffi49:=15]
+  dt[(2200<=sic&sic<=2269)|(2270<=sic&sic<=2279)|(2280<=sic&sic<=2284)|(2290<=sic&sic<=2295)|(2297<=sic&sic<=2297)|(2298<=sic&sic<=2298)|(2299<=sic&sic<=2299)|(2393<=sic&sic<=2395)|(2397<=sic&sic<=2399),ffi49:=16]
+  dt[(800<=sic&sic<=899)|(2400<=sic&sic<=2439)|(2450<=sic&sic<=2459)|(2490<=sic&sic<=2499)|(2660<=sic&sic<=2661)|(2950<=sic&sic<=2952)|(3200<=sic&sic<=3200)|(3210<=sic&sic<=3211)|(3240<=sic&sic<=3241)|(3250<=sic&sic<=3259)|(3261<=sic&sic<=3261)|(3264<=sic&sic<=3264)|(3270<=sic&sic<=3275)|(3280<=sic&sic<=3281)|(3290<=sic&sic<=3293)|(3295<=sic&sic<=3299)|(3420<=sic&sic<=3429)|(3430<=sic&sic<=3433)|(3440<=sic&sic<=3441)|(3442<=sic&sic<=3442)|(3446<=sic&sic<=3446)|(3448<=sic&sic<=3448)|(3449<=sic&sic<=3449)|(3450<=sic&sic<=3451)|(3452<=sic&sic<=3452)|(3490<=sic&sic<=3499)|(3996<=sic&sic<=3996),ffi49:=17]
+  dt[(1500<=sic&sic<=1511)|(1520<=sic&sic<=1529)|(1530<=sic&sic<=1539)|(1540<=sic&sic<=1549)|(1600<=sic&sic<=1699)|(1700<=sic&sic<=1799),ffi49:=18]
+  dt[(3300<=sic&sic<=3300)|(3310<=sic&sic<=3317)|(3320<=sic&sic<=3325)|(3330<=sic&sic<=3339)|(3340<=sic&sic<=3341)|(3350<=sic&sic<=3357)|(3360<=sic&sic<=3369)|(3370<=sic&sic<=3379)|(3390<=sic&sic<=3399),ffi49:=19]
+  dt[(3400<=sic&sic<=3400)|(3443<=sic&sic<=3443)|(3444<=sic&sic<=3444)|(3460<=sic&sic<=3469)|(3470<=sic&sic<=3479),ffi49:=20]
+  dt[(3510<=sic&sic<=3519)|(3520<=sic&sic<=3529)|(3530<=sic&sic<=3530)|(3531<=sic&sic<=3531)|(3532<=sic&sic<=3532)|(3533<=sic&sic<=3533)|(3534<=sic&sic<=3534)|(3535<=sic&sic<=3535)|(3536<=sic&sic<=3536)|(3538<=sic&sic<=3538)|(3540<=sic&sic<=3549)|(3550<=sic&sic<=3559)|(3560<=sic&sic<=3569)|(3580<=sic&sic<=3580)|(3581<=sic&sic<=3581)|(3582<=sic&sic<=3582)|(3585<=sic&sic<=3585)|(3586<=sic&sic<=3586)|(3589<=sic&sic<=3589)|(3590<=sic&sic<=3599),ffi49:=21]
+  dt[(3600<=sic&sic<=3600)|(3610<=sic&sic<=3613)|(3620<=sic&sic<=3621)|(3623<=sic&sic<=3629)|(3640<=sic&sic<=3644)|(3645<=sic&sic<=3645)|(3646<=sic&sic<=3646)|(3648<=sic&sic<=3649)|(3660<=sic&sic<=3660)|(3690<=sic&sic<=3690)|(3691<=sic&sic<=3692)|(3699<=sic&sic<=3699),ffi49:=22]
+  dt[(2296<=sic&sic<=2296)|(2396<=sic&sic<=2396)|(3010<=sic&sic<=3011)|(3537<=sic&sic<=3537)|(3647<=sic&sic<=3647)|(3694<=sic&sic<=3694)|(3700<=sic&sic<=3700)|(3710<=sic&sic<=3710)|(3711<=sic&sic<=3711)|(3713<=sic&sic<=3713)|(3714<=sic&sic<=3714)|(3715<=sic&sic<=3715)|(3716<=sic&sic<=3716)|(3792<=sic&sic<=3792)|(3790<=sic&sic<=3791)|(3799<=sic&sic<=3799),ffi49:=23]
+  dt[(3720<=sic&sic<=3720)|(3721<=sic&sic<=3721)|(3723<=sic&sic<=3724)|(3725<=sic&sic<=3725)|(3728<=sic&sic<=3729),ffi49:=24]
+  dt[(3730<=sic&sic<=3731)|(3740<=sic&sic<=3743),ffi49:=25]
+  dt[(3760<=sic&sic<=3769)|(3795<=sic&sic<=3795)|(3480<=sic&sic<=3489),ffi49:=26]
+  dt[(1040<=sic&sic<=1049),ffi49:=27]
+  dt[(1000<=sic&sic<=1009)|(1010<=sic&sic<=1019)|(1020<=sic&sic<=1029)|(1030<=sic&sic<=1039)|(1050<=sic&sic<=1059)|(1060<=sic&sic<=1069)|(1070<=sic&sic<=1079)|(1080<=sic&sic<=1089)|(1090<=sic&sic<=1099)|(1100<=sic&sic<=1119)|(1400<=sic&sic<=1499),ffi49:=28]
+  dt[(1200<=sic&sic<=1299),ffi49:=29]
+  dt[(1300<=sic&sic<=1300)|(1310<=sic&sic<=1319)|(1320<=sic&sic<=1329)|(1330<=sic&sic<=1339)|(1370<=sic&sic<=1379)|(1380<=sic&sic<=1380)|(1381<=sic&sic<=1381)|(1382<=sic&sic<=1382)|(1389<=sic&sic<=1389)|(2900<=sic&sic<=2912)|(2990<=sic&sic<=2999),ffi49:=30] 
+  dt[(4900<=sic&sic<=4900)|(4910<=sic&sic<=4911)|(4920<=sic&sic<=4922)|(4923<=sic&sic<=4923)|(4924<=sic&sic<=4925)|(4930<=sic&sic<=4931)|(4932<=sic&sic<=4932)|(4939<=sic&sic<=4939)|(4940<=sic&sic<=4942),ffi49:=31] 
+  dt[(4800<=sic&sic<=4800)|(4810<=sic&sic<=4813)|(4820<=sic&sic<=4822)|(4830<=sic&sic<=4839)|(4840<=sic&sic<=4841)|(4880<=sic&sic<=4889)|(4890<=sic&sic<=4890)|(4891<=sic&sic<=4891)|(4892<=sic&sic<=4892)|(4899<=sic&sic<=4899),ffi49:=32]
+  dt[(7020<=sic&sic<=7021)|(7030<=sic&sic<=7033)|(7200<=sic&sic<=7200)|(7210<=sic&sic<=7212)|(7214<=sic&sic<=7214)|(7215<=sic&sic<=7216)|(7217<=sic&sic<=7217)|(7219<=sic&sic<=7219)|(7220<=sic&sic<=7221)|(7230<=sic&sic<=7231)|(7240<=sic&sic<=7241)|(7250<=sic&sic<=7251)|(7260<=sic&sic<=7269)|(7270<=sic&sic<=7290)|(7291<=sic&sic<=7291)|(7292<=sic&sic<=7299)|(7395<=sic&sic<=7395)|(7500<=sic&sic<=7500)|(7520<=sic&sic<=7529)|(7530<=sic&sic<=7539)|(7540<=sic&sic<=7549)|(7600<=sic&sic<=7600)|(7620<=sic&sic<=7620)|(7622<=sic&sic<=7622)|(7623<=sic&sic<=7623)|(7629<=sic&sic<=7629)|(7630<=sic&sic<=7631)|(7640<=sic&sic<=7641)|(7690<=sic&sic<=7699)|(8100<=sic&sic<=8199)|(8200<=sic&sic<=8299)|(8300<=sic&sic<=8399)|(8400<=sic&sic<=8499)|(8600<=sic&sic<=8699)|(8800<=sic&sic<=8899)|(7510<=sic&sic<=7515),ffi49:=33]
+  dt[(2750<=sic&sic<=2759)|(3993<=sic&sic<=3993)|(7218<=sic&sic<=7218)|(7300<=sic&sic<=7300)|(7310<=sic&sic<=7319)|(7320<=sic&sic<=7329)|(7330<=sic&sic<=7339)|(7340<=sic&sic<=7342)|(7349<=sic&sic<=7349)|(7350<=sic&sic<=7351)|(7352<=sic&sic<=7352)|(7353<=sic&sic<=7353)|(7359<=sic&sic<=7359)|(7360<=sic&sic<=7369)|(7374<=sic&sic<=7374)|(7376<=sic&sic<=7376)|(7377<=sic&sic<=7377)|(7378<=sic&sic<=7378)|(7379<=sic&sic<=7379)|(7380<=sic&sic<=7380)|(7381<=sic&sic<=7382)|(7383<=sic&sic<=7383)|(7384<=sic&sic<=7384)|(7385<=sic&sic<=7385)|(7389<=sic&sic<=7390)|(7391<=sic&sic<=7391)|(7392<=sic&sic<=7392)|(7393<=sic&sic<=7393)|(7394<=sic&sic<=7394)|(7396<=sic&sic<=7396)|(7397<=sic&sic<=7397)|(7399<=sic&sic<=7399)|(7519<=sic&sic<=7519)|(8700<=sic&sic<=8700)|(8710<=sic&sic<=8713)|(8720<=sic&sic<=8721)|(8730<=sic&sic<=8734)|(8740<=sic&sic<=8748)|(8900<=sic&sic<=8910)|(8911<=sic&sic<=8911)|(8920<=sic&sic<=8999)|(4220<=sic&sic<=4229),ffi49:=34]
+  dt[(3570<=sic&sic<=3579)|(3680<=sic&sic<=3680)|(3681<=sic&sic<=3681)|(3682<=sic&sic<=3682)|(3683<=sic&sic<=3683)|(3684<=sic&sic<=3684)|(3685<=sic&sic<=3685)|(3686<=sic&sic<=3686)|(3687<=sic&sic<=3687)|(3688<=sic&sic<=3688)|(3689<=sic&sic<=3689)|(3695<=sic&sic<=3695),ffi49:=35]         
+  dt[(7370<=sic&sic<=7372)|(7375<=sic&sic<=7375)|(7373<=sic&sic<=7373),ffi49:=36]  
+  dt[(3622<=sic&sic<=3622)|(3661<=sic&sic<=3661)|(3662<=sic&sic<=3662)|(3663<=sic&sic<=3663)|(3664<=sic&sic<=3664)|(3665<=sic&sic<=3665)|(3666<=sic&sic<=3666)|(3669<=sic&sic<=3669)|(3670<=sic&sic<=3679)|(3810<=sic&sic<=3810)|(3812<=sic&sic<=3812),ffi49:=37] 
+  dt[(3811<=sic&sic<=3811)|(3820<=sic&sic<=3820)|(3821<=sic&sic<=3821)|(3822<=sic&sic<=3822)|(3823<=sic&sic<=3823)|(3824<=sic&sic<=3824)|(3825<=sic&sic<=3825)|(3826<=sic&sic<=3826)|(3827<=sic&sic<=3827)|(3829<=sic&sic<=3829)|(3830<=sic&sic<=3839),ffi49:=38]               
+  dt[(2520<=sic&sic<=2549)|(2600<=sic&sic<=2639)|(2670<=sic&sic<=2699)|(2760<=sic&sic<=2761)|(3950<=sic&sic<=3955),ffi49:=39]               
+  dt[(2440<=sic&sic<=2449)|(2640<=sic&sic<=2659)|(3220<=sic&sic<=3221)|(3410<=sic&sic<=3412),ffi49:=40] 
+  dt[(4000<=sic&sic<=4013)|(4040<=sic&sic<=4049)|(4100<=sic&sic<=4100)|(4110<=sic&sic<=4119)|(4120<=sic&sic<=4121)|(4130<=sic&sic<=4131)|(4140<=sic&sic<=4142)|(4150<=sic&sic<=4151)|(4170<=sic&sic<=4173)|(4190<=sic&sic<=4199)|(4200<=sic&sic<=4200)|(4210<=sic&sic<=4219)|(4230<=sic&sic<=4231)|(4240<=sic&sic<=4249)|(4400<=sic&sic<=4499)|(4500<=sic&sic<=4599)|(4600<=sic&sic<=4699)|(4700<=sic&sic<=4700)|(4710<=sic&sic<=4712)|(4720<=sic&sic<=4729)|(4730<=sic&sic<=4739)|(4740<=sic&sic<=4749)|(4780<=sic&sic<=4780)|(4782<=sic&sic<=4782)|(4783<=sic&sic<=4783)|(4784<=sic&sic<=4784)|(4785<=sic&sic<=4785)|(4789<=sic&sic<=4789),ffi49:=41]
+  dt[(5000<=sic&sic<=5000)|(5010<=sic&sic<=5015)|(5020<=sic&sic<=5023)|(5030<=sic&sic<=5039)|(5040<=sic&sic<=5042)|(5043<=sic&sic<=5043)|(5044<=sic&sic<=5044)|(5045<=sic&sic<=5045)|(5046<=sic&sic<=5046)|(5047<=sic&sic<=5047)|(5048<=sic&sic<=5048)|(5049<=sic&sic<=5049)|(5050<=sic&sic<=5059)|(5060<=sic&sic<=5060)|(5063<=sic&sic<=5063)|(5064<=sic&sic<=5064)|(5065<=sic&sic<=5065)|(5070<=sic&sic<=5078)|(5080<=sic&sic<=5080)|(5081<=sic&sic<=5081)|(5082<=sic&sic<=5082)|(5083<=sic&sic<=5083)|(5084<=sic&sic<=5084)|(5085<=sic&sic<=5085)|(5086<=sic&sic<=5087)|(5088<=sic&sic<=5088)|(5090<=sic&sic<=5090)|(5091<=sic&sic<=5092)|(5093<=sic&sic<=5093)|(5094<=sic&sic<=5094)|(5099<=sic&sic<=5099)|(5100<=sic&sic<=5100)|(5110<=sic&sic<=5113)|(5120<=sic&sic<=5122)|(5130<=sic&sic<=5139)|(5140<=sic&sic<=5149)|(5150<=sic&sic<=5159)|(5160<=sic&sic<=5169)|(5170<=sic&sic<=5172)|(5180<=sic&sic<=5182)|(5190<=sic&sic<=5199),ffi49:=42]
+  dt[(5200<=sic&sic<=5200)|(5210<=sic&sic<=5219)|(5220<=sic&sic<=5229)|(5230<=sic&sic<=5231)|(5250<=sic&sic<=5251)|(5260<=sic&sic<=5261)|(5270<=sic&sic<=5271)|(5300<=sic&sic<=5300)|(5310<=sic&sic<=5311)|(5320<=sic&sic<=5320)|(5330<=sic&sic<=5331)|(5334<=sic&sic<=5334)|(5340<=sic&sic<=5349)|(5390<=sic&sic<=5399)|(5400<=sic&sic<=5400)|(5410<=sic&sic<=5411)|(5412<=sic&sic<=5412)|(5420<=sic&sic<=5429)|(5430<=sic&sic<=5439)|(5440<=sic&sic<=5449)|(5450<=sic&sic<=5459)|(5460<=sic&sic<=5469)|(5490<=sic&sic<=5499)|(5500<=sic&sic<=5500)|(5510<=sic&sic<=5529)|(5530<=sic&sic<=5539)|(5540<=sic&sic<=5549)|(5550<=sic&sic<=5559)|(5560<=sic&sic<=5569)|(5570<=sic&sic<=5579)|(5590<=sic&sic<=5599)|(5600<=sic&sic<=5699)|(5700<=sic&sic<=5700)|(5710<=sic&sic<=5719)|(5720<=sic&sic<=5722)|(5730<=sic&sic<=5733)|(5734<=sic&sic<=5734)|(5735<=sic&sic<=5735)|(5736<=sic&sic<=5736)|(5750<=sic&sic<=5799)|(5900<=sic&sic<=5900)|(5910<=sic&sic<=5912)|(5920<=sic&sic<=5929)|(5930<=sic&sic<=5932)|(5940<=sic&sic<=5940)|(5941<=sic&sic<=5941)|(5942<=sic&sic<=5942)|(5943<=sic&sic<=5943)|(5944<=sic&sic<=5944)|(5945<=sic&sic<=5945)|(5946<=sic&sic<=5946)|(5947<=sic&sic<=5947)|(5948<=sic&sic<=5948)|(5949<=sic&sic<=5949)|(5950<=sic&sic<=5959)|(5960<=sic&sic<=5969)|(5970<=sic&sic<=5979)|(5980<=sic&sic<=5989)|(5990<=sic&sic<=5990)|(5992<=sic&sic<=5992)|(5993<=sic&sic<=5993)|(5994<=sic&sic<=5994)|(5995<=sic&sic<=5995)|(5999<=sic&sic<=5999),ffi49:=43]
+  dt[(5800<=sic&sic<=5819)|(5820<=sic&sic<=5829)|(5890<=sic&sic<=5899)|(7000<=sic&sic<=7000)|(7010<=sic&sic<=7019)|(7040<=sic&sic<=7049)|(7213<=sic&sic<=7213),ffi49:=44]        
+  dt[(6000<=sic&sic<=6000)|(6010<=sic&sic<=6019)|(6020<=sic&sic<=6020)|(6021<=sic&sic<=6021)|(6022<=sic&sic<=6022)|(6023<=sic&sic<=6024)|(6025<=sic&sic<=6025)|(6026<=sic&sic<=6026)|(6027<=sic&sic<=6027)|(6028<=sic&sic<=6029)|(6030<=sic&sic<=6036)|(6040<=sic&sic<=6059)|(6060<=sic&sic<=6062)|(6080<=sic&sic<=6082)|(6090<=sic&sic<=6099)|(6100<=sic&sic<=6100)|(6110<=sic&sic<=6111)|(6112<=sic&sic<=6113)|(6120<=sic&sic<=6129)|(6130<=sic&sic<=6139)|(6140<=sic&sic<=6149)|(6150<=sic&sic<=6159)|(6160<=sic&sic<=6169)|(6170<=sic&sic<=6179)|(6190<=sic&sic<=6199),ffi49:=45]       
+  dt[(6300<=sic&sic<=6300)|(6310<=sic&sic<=6319)|(6320<=sic&sic<=6329)|(6330<=sic&sic<=6331)|(6350<=sic&sic<=6351)|(6360<=sic&sic<=6361)|(6370<=sic&sic<=6379)|(6390<=sic&sic<=6399)|(6400<=sic&sic<=6411),ffi49:=46]
+  dt[(6500<=sic&sic<=6500)|(6510<=sic&sic<=6510)|(6512<=sic&sic<=6512)|(6513<=sic&sic<=6513)|(6514<=sic&sic<=6514)|(6515<=sic&sic<=6515)|(6517<=sic&sic<=6519)|(6520<=sic&sic<=6529)|(6530<=sic&sic<=6531)|(6517<=sic&sic<=6519)|(6520<=sic&sic<=6529)|(6530<=sic&sic<=6531)|(6532<=sic&sic<=6532)|(6540<=sic&sic<=6541)|(6550<=sic&sic<=6553)|(6590<=sic&sic<=6599)|(6610<=sic&sic<=6611),ffi49:=47]
+  dt[(6200<=sic&sic<=6299)|(6700<=sic&sic<=6700)|(6710<=sic&sic<=6719)|(6720<=sic&sic<=6722)|(6723<=sic&sic<=6723)|(6724<=sic&sic<=6724)|(6725<=sic&sic<=6725)|(6726<=sic&sic<=6726)|(6730<=sic&sic<=6733)|(6740<=sic&sic<=6779)|(6790<=sic&sic<=6791)|(6792<=sic&sic<=6792)|(6793<=sic&sic<=6793)|(6794<=sic&sic<=6794)|(6795<=sic&sic<=6795)|(6798<=sic&sic<=6798)|(6799<=sic&sic<=6799),ffi49:=48]
+  dt[(4950<=sic&sic<=4959)|(4960<=sic&sic<=4961)|(4970<=sic&sic<=4971)|(4990<=sic&sic<=4991),ffi49:=49]   
+}
+```
+
