@@ -42,8 +42,8 @@ nav li:hover .sub,nav li:focus-within .sub{display:flex}
 
 /* 影馆横幅：和影馆仓库的 banner.html 同一套画法，尺寸按横幅自身算。
    高度固定，文字靠左、须弥山靠右，大小都不变，窗口变宽变窄时只有中间的渐变拉长缩短；很窄时才缩小 */
-.walk{container-type:size;height:clamp(100px,36px + 17vw,146px);margin-bottom:64px}
-.walk a{--fs:clamp(20px,min(4.7cqw,25cqh),37px);--pad:clamp(16px,5cqw,64px);--em:11.9;--h:min(84cqh,24cqw,190px);--r:clamp(8px,8cqw,130px);
+.walk{container-type:size;height:clamp(84px,30px + 14vw,122px);margin-bottom:64px}
+.walk a{--fs:clamp(20px,min(4.7cqw,27cqh),37px);--pad:clamp(16px,5cqw,64px);--em:11.9;--h:min(84cqh,24cqw,190px);--r:clamp(8px,8cqw,130px);
   --e:calc(var(--pad) + var(--em)*var(--fs));--cx:calc(100% - var(--r) - var(--h)*.676);
   position:relative;display:block;height:100%;overflow:hidden;text-decoration:none;color:#f6f1e8;background:#15120f;font-family:Garamond-banner,Garamond,"Times New Roman",serif}
 .walk a::before{content:"";position:absolute;inset:0;
@@ -83,6 +83,12 @@ nav li:hover .sub,nav li:focus-within .sub{display:flex}
 .album p:last-child{margin:0}
 .gear{margin:0;padding:28px 20px;text-align:center;font:17px/1.7 var(--mono)}
 
+/* Museum：页头只留导航，影馆占满下面的屏幕 */
+.slim{min-height:0;background-position:center 40%}
+.slim .title{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);padding:0}
+.hall{display:block;width:100%;height:calc(100vh - 56px);height:calc(100svh - 56px);min-height:420px;border:0;background:#15120f}
+.wide{margin:0;padding:20px 20px 0;text-align:center;font-size:15px}
+
 /* 相册 */
 .photos{display:flex;gap:30px;align-items:flex-start;padding-top:28px;min-height:60vh}
 .col{flex:1;display:flex;flex-direction:column;gap:34px}
@@ -97,6 +103,8 @@ footer{padding:22px 20px 30px;text-align:center;font-size:14px;color:var(--soft)
   .bar{flex-direction:column;align-items:stretch;padding:8px 14px 0}
   .top{min-height:270px;background-image:linear-gradient(rgba(5,10,24,.62),rgba(5,10,24,.1) 60%),url(img/header.jpg)}
   .left{display:none}
+  .slim{min-height:0}
+  .hall{height:calc(100vh - 100px);height:calc(100svh - 100px)}
   nav ul{justify-content:space-between}
   nav a{padding-inline:4px;font-size:15px}
   nav .sub,nav li:hover .sub,nav li:focus-within .sub{display:none}

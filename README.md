@@ -3,7 +3,7 @@
 纯静态网页，放在 GitHub Pages 上，不依赖任何外部网站（字体、照片、CV、代码都在这个仓库里）。
 
 ## 改内容
-- 首页 `index.html`，CV `cv/index.html`，论文 `research/index.html`，代码 `codes/index.html`。在 GitHub 网页上打开文件，点铅笔图标改文字，保存后几分钟生效。
+- 首页 `index.html`，CV `cv/index.html`，论文 `research/index.html`，影馆页 `museum/index.html`（里面嵌入 museum.yonghao.info），代码 `codes/index.html`。在 GitHub 网页上打开文件，点铅笔图标改文字，保存后几分钟生效。
 - 换 CV：把新文件命名为 `CV_Yonghao.pdf`，上传到 `files/`，覆盖旧的。
 - 换样式（颜色、字号、横幅高度）：`style.css`。
 
